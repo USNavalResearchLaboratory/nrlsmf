@@ -41,6 +41,11 @@ Phases
    nrlsmf has no way to learn the previous hop. EM_ACKs then go to every
    peer and name no relay. Relays must still reach FORWARD, and no EM_ACK
    may be encapsulated toward a flow source.
+4. GRE protected by IPsec: ESP in transport mode between every pair of
+   routers, for GRE only. nrlsmf's raw GRE socket only sees GRE after
+   the kernel has removed ESP, so it must still learn each previous hop
+   from the outer header. u0 sees only ESP, so this phase checks the
+   routers' state and the traffic, and that no plain GRE crosses u0.
 
 Each phase checks, for every flow:
 * on the wire (captured on u0): every EM_ACK's outer source is the
@@ -110,6 +115,11 @@ ROUTER_BY_ADDR = {**ROUTER_BY_UNDERLAY,
 ACK_WINDOW_S = 12
 IDLE_MAX_PPS = 1
 WINDOW_S = 3.0
+
+# Test keys for the IPsec phase.
+ESP_ENC = "0x" + "11" * 16
+ESP_AUTH = "0x" + "22" * 32
+GRE_PROTO = 47
 
 
 # ---------------------------------------------------------------------
@@ -444,10 +454,75 @@ def check_traffic(phase):
             )
 
 
-def run_phase(phase, env, relay_known):
+def esp_spi(src, dst):
+    names = list(ROUTERS)
+    return 0x1000 + 0x10 * names.index(src) + names.index(dst)
+
+
+def start_esp():
+    """ESP transport mode for GRE between every pair of routers."""
+    for name, cfg in ROUTERS.items():
+        step(name, "ip xfrm policy flush; ip xfrm state flush")
+        local = cfg["underlay"]
+        for other, ocfg in ROUTERS.items():
+            if other == name:
+                continue
+            peer = ocfg["underlay"]
+            for src, dst, spi in ((local, peer, esp_spi(name, other)),
+                                  (peer, local, esp_spi(other, name))):
+                step(
+                    name,
+                    f"ip xfrm state add src {src} dst {dst} proto esp "
+                    f"spi {spi:#x} mode transport "
+                    f"auth 'hmac(sha256)' {ESP_AUTH} enc 'cbc(aes)' {ESP_ENC}",
+                )
+            for src, dst, direction in ((local, peer, "out"), (peer, local, "in")):
+                step(
+                    name,
+                    f"ip xfrm policy add src {src}/32 dst {dst}/32 "
+                    f"proto {GRE_PROTO} dir {direction} "
+                    f"tmpl src {src} dst {dst} proto esp mode transport",
+                )
+    for src, scfg in ROUTERS.items():
+        for dst, dcfg in ROUTERS.items():
+            if src != dst:
+                wait_step(
+                    src,
+                    f"ping -c1 -W3 -I {scfg['overlay']} {dcfg['overlay']}",
+                    match="1 received",
+                    desc=f"{src} ping overlay {dst} ({dcfg['overlay']}) over ESP",
+                    timeout=20,
+                )
+
+
+def stop_esp():
+    for name in ROUTERS:
+        step(name, "ip xfrm policy flush; ip xfrm state flush")
+
+
+def capture_underlay(proto, window_s=WINDOW_S):
+    """Lines tcpdump prints on u0 for IP protocol proto over window_s."""
+    raw = step(
+        "u0",
+        f"timeout {window_s} tcpdump -nn -l -i any 'ip proto {proto}' 2>/dev/null || true",
+    )
+    return [ln for ln in str(raw).splitlines() if " > " in ln]
+
+
+def check_esp_only(phase):
+    gre = capture_underlay(GRE_PROTO)
+    esp = capture_underlay("50")
+    test_step(esp, f"[{phase}] u0 sees ESP between the routers ({len(esp)} packets)",
+              target="u0")
+    test_step(not gre, f"[{phase}] u0 sees no plain GRE ({len(gre)} packets: {gre[:3]})",
+              target="u0")
+
+
+def run_phase(phase, env, relay_known, wire=True):
     section(f"[{phase}] Start elastic nrlsmf")
     stop_nrlsmf()
-    start_ack_capture("u0", phase)
+    if wire:
+        start_ack_capture("u0", phase)
     start_nrlsmf(phase, env)
 
     section(f"[{phase}] Relays reach FORWARD; receivers and relays agree")
@@ -456,6 +531,8 @@ def run_phase(phase, env, relay_known):
     section(f"[{phase}] Traffic follows the acknowledgements")
     check_traffic(phase)
 
+    if not wire:
+        return
     section(f"[{phase}] EM_ACKs on the wire")
     time.sleep(ACK_WINDOW_S)
     acks = read_ack_capture("u0", phase)
@@ -565,6 +642,13 @@ run_phase(
     "NRLSMF_TEST_CAPTURE_INNER_SRC=1 NRLSMF_TEST_NO_GRE_OUTER_SOCKET=1",
     relay_known=False,
 )
+
+section("[esp] Protect GRE with IPsec (ESP transport mode)")
+start_esp()
+run_phase("esp", "", relay_known=True, wire=False)
+section("[esp] Only ESP crosses the underlay")
+check_esp_only("esp")
+stop_esp()
 
 section("Cleanup")
 
