@@ -49,6 +49,17 @@ What this example covers
 * nrlsmf classic flooding (`cf`) on each router's host LAN plus gre1.
   Iperf is sourced on h0 and received on h1/h2/h3.
 
+GRE receive with nrlsmf running
+---------------------------------
+nrlsmf reads GRE with a raw socket to learn each packet's outer source.
+That must not change how the kernel receives the tunnel's own traffic:
+GRO on gre1 still has to run. To see that, r0 sends UDP to a second
+overlay address that it maps to r1, and a tc ingress action on r1's gre1
+rewrites that destination to r1's overlay address, fixing only the IP
+header checksum. The packet is delivered only if GRO verified its UDP
+checksum before tc changed the destination. This is checked before
+nrlsmf starts and while it runs.
+
 After the cf overlay-mcast passes, the same nrlsmf processes get
 runtime ``with-frr`` and ``elastic overlay`` (maps and grouping stay).
 Keep h1 receiving, stop h2/h3, and expect at most 1 pps on the
@@ -108,6 +119,58 @@ LOCAL_SCRIPT = script_dir() / "local_mcast.py"
 LINKLOCAL_MCAST = "224.0.0.2"
 # Not 5555: nrlsmf treats that port as elastic control.
 TEST_PORT = 6000
+
+
+UDP_SCRIPT = script_dir() / "udp_count.py"
+GRO_PROBE_SENT = 10
+# A second overlay address that r0 maps to r1. r1 rewrites it to its
+# own overlay address after GRO.
+GRO_PROBE_DST = "172.16.0.102"
+
+
+def check_gre_rx_gro(label):
+    """r0 sends UDP to GRO_PROBE_DST; r1 rewrites it after GRO and must get it."""
+    r1 = ROUTERS["r1"]
+    step(
+        "r0",
+        f"ip neigh replace {GRO_PROBE_DST} lladdr {r1['underlay']} "
+        f"nud permanent dev {GRE_DEV}",
+    )
+    step("r1", f"tc qdisc del dev {GRE_DEV} ingress 2>/dev/null || true")
+    step("r1", f"tc qdisc add dev {GRE_DEV} ingress")
+    step(
+        "r1",
+        f"tc filter add dev {GRE_DEV} parent ffff: protocol ip prio 1 "
+        f"u32 match ip dst {GRO_PROBE_DST}/32 "
+        f"action pedit ex munge ip dst set {r1['overlay']} pipe action csum iph",
+    )
+    step("r1", "rm -f gro-probe.log")
+    step(
+        "r1",
+        f"python3 {UDP_SCRIPT} recv {TEST_PORT} 4 > gro-probe.log 2>&1 &",
+    )
+    time.sleep(1)
+    step(
+        "r0",
+        f"python3 {UDP_SCRIPT} send {GRO_PROBE_DST} {TEST_PORT} {GRO_PROBE_SENT}",
+    )
+    ok, counts = wait_step(
+        "r1",
+        "cat gro-probe.log",
+        match=r"received=(\d+)",
+        desc=f"r1 receiver finished ({label})",
+        timeout=10,
+    )
+    got = int(counts[0]) if ok else 0
+    csum_errors = step("r1", "nstat -az UdpInCsumErrors | tail -n1")
+    test_step(
+        got >= GRO_PROBE_SENT - 2,
+        f"r1 gets UDP rewritten from {GRO_PROBE_DST} to {r1['overlay']} after GRO "
+        f"{label} ({got} of {GRO_PROBE_SENT}; {' '.join(str(csum_errors).split())})",
+        target="r1",
+    )
+    step("r1", f"tc qdisc del dev {GRE_DEV} ingress")
+    step("r0", f"ip neigh del {GRO_PROBE_DST} dev {GRE_DEV}")
 
 
 def learned_remotes(node, instance):
@@ -226,6 +289,10 @@ for src, scfg in ROUTERS.items():
             timeout=20,
         )
 
+section("GRE receive: GRO before nrlsmf")
+
+check_gre_rx_gro("before nrlsmf")
+
 section("Start nrlsmf classic flooding on mGRE")
 
 # Overlay mcast inject dests: one map per other router's underlay address.
@@ -279,6 +346,10 @@ for name, cfg in ROUTERS.items():
         min_count=3,
         want_c=True,
     )
+
+section("GRE receive: GRO while nrlsmf runs")
+
+check_gre_rx_gro("while nrlsmf runs")
 
 section("[Static] Overlay multicast: h0 -> SMF -> h1/h2/h3 (explicit map)")
 
