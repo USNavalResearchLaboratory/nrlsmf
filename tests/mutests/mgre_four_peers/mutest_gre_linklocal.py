@@ -13,6 +13,11 @@ group is elastic, then the same routers are restarted with advertise.
 
 Link-local multicast (224.0.0.0/24) is forwarded at the send rate.
 Other multicast on the same group stays under elastic flow control.
+
+Routing daemons on the routers themselves send and receive link-local
+multicast (224.0.0.2) on the GRE device. Each nrlsmf mode is checked
+for local delivery to a socket bound to the group and joined on the
+GRE device, as well as forwarding.
 """
 
 from munet.mutest.userapi import script_dir
@@ -48,6 +53,41 @@ ROUTERS = ("r0", "r1")
 RECEIVERS = ("h1",)
 GLOBAL_MCAST = "239.0.0.1"
 LINKLOCAL_MCAST = "224.0.0.9"
+LOCAL_MCAST = "224.0.0.2"
+# Not 5555: nrlsmf treats that port as elastic control.
+LOCAL_PORT = 6000
+LOCAL_SENT = 20
+LOCAL_SCRIPT = script_dir() / "local_mcast.py"
+
+
+def check_local_delivery(mode):
+    """r0 sends LOCAL_MCAST on gre1; r1's group socket must get it."""
+    step("r1", "rm -f local-mcast.log")
+    step(
+        "r1",
+        f"python3 {LOCAL_SCRIPT} recv {GRE_DEV} {LOCAL_MCAST} {LOCAL_PORT} 5 "
+        "> local-mcast.log 2>&1 &",
+    )
+    time.sleep(1)
+    step(
+        "r0",
+        f"python3 {LOCAL_SCRIPT} send {GRE_DEV} {LOCAL_MCAST} {LOCAL_PORT} "
+        f"{LOCAL_SENT}",
+    )
+    ok, counts = wait_step(
+        "r1",
+        "cat local-mcast.log",
+        match=r"group=(\d+) wildcard=(\d+)",
+        desc=f"r1 local receiver finished ({mode})",
+        timeout=10,
+    )
+    group, wildcard = (int(n) for n in counts) if ok else (0, 0)
+    test_step(
+        group >= LOCAL_SENT - 2,
+        f"r1 group socket receives {LOCAL_MCAST} on {GRE_DEV} {mode} "
+        f"({group} of {LOCAL_SENT}, wildcard {wildcard})",
+        target="r1",
+    )
 
 
 def start_smf(advertise):
@@ -171,9 +211,14 @@ wait_step(
     timeout=20,
 )
 
+section("Local delivery of link-local multicast without nrlsmf")
+
+check_local_delivery("without nrlsmf")
+
 section("Elastic tunnel group")
 
 start_smf(advertise=False)
+check_local_delivery("with an elastic tunnel group")
 
 section("Other multicast stays under elastic flow control")
 
@@ -196,6 +241,7 @@ test_step(
 section("Advertise mode still forwards link-local multicast")
 
 start_smf(advertise=True)
+check_local_delivery("with advertise")
 pps = steady_pps(GLOBAL_MCAST, "16")
 test_step(
     pps <= 2.0,
