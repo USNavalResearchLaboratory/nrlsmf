@@ -40,6 +40,11 @@ What this example covers
         2. Stop nrlsmf on sender r0 and restart it with
            `map gre1,<local>,dynamic` so the same dests are learned
            from kernel `ip neigh`. Receivers keep their explicit maps.
+           Entries that are not tunnel peers are not learned: the
+           multicast entries the kernel adds when r0 sends link-local
+           multicast on gre1 (each maps a group to itself), and a peer
+           entry mapped to r0's own underlay address. Restoring that
+           entry's real underlay address learns the peer again.
       `0.0.0.0` remains the kernel wildcard remote (not a send dest).
 * nrlsmf classic flooding (`cf`) on each router's host LAN plus gre1.
   Iperf is sourced on h0 and received on h1/h2/h3.
@@ -83,6 +88,7 @@ from smf_cli import check_group_elastic
 from smf_cli import check_show_neighbors
 from smf_cli import check_show_tunnel
 from smf_cli import cli_cmd
+from smf_cli import show_json
 from smf_cli import wait_em_flow
 from smf_cli import wait_em_managed
 
@@ -98,6 +104,32 @@ OVERLAY_MCAST = "239.0.0.1"
 # Dedicated name: kernel fallback gre0 (remote any) will steal inbound
 # GRE and the overlay subnet if we try to reuse it.
 GRE_DEV = "gre1"
+LOCAL_SCRIPT = script_dir() / "local_mcast.py"
+LINKLOCAL_MCAST = "224.0.0.2"
+# Not 5555: nrlsmf treats that port as elastic control.
+TEST_PORT = 6000
+
+
+def learned_remotes(node, instance):
+    """Underlay remotes nrlsmf has for GRE_DEV (show tunnel)."""
+    rows = show_json(node, "show tunnel", instance) or []
+    return {
+        r.get("Remote")
+        for r in rows
+        if isinstance(r, dict) and r.get("Interface") == GRE_DEV
+        and r.get("Remote") not in (None, "-", "0.0.0.0")
+    }
+
+
+def wait_learned_remotes(node, instance, want, desc, timeout=15):
+    deadline = time.time() + timeout
+    have = set()
+    while time.time() < deadline:
+        have = learned_remotes(node, instance)
+        if have == want:
+            break
+        time.sleep(1)
+    test_step(have == want, f"{desc} (got {sorted(have)})", target=node)
 
 
 section("Disable offloads and wait for underlay addresses")
@@ -306,6 +338,50 @@ check_show_neighbors(
     remotes=[p["underlay"] for p in peers_r0],
     neighbor_ips=[p["overlay"] for p in peers_r0],
     min_count=3,
+)
+
+section("[Static] map dynamic learns only tunnel peers")
+
+R0_PEERS = {p["underlay"] for p in peers_r0}
+
+# Sending link-local multicast on gre1 makes the kernel add a NOARP entry
+# that maps the group to itself.
+step(
+    "r0",
+    f"python3 {LOCAL_SCRIPT} send {GRE_DEV} {LINKLOCAL_MCAST} {TEST_PORT} 1",
+)
+wait_step(
+    "r0",
+    f"ip neigh show dev {GRE_DEV} nud all",
+    match=f"{LINKLOCAL_MCAST} lladdr {LINKLOCAL_MCAST}",
+    desc=f"r0 kernel has a multicast neighbor entry for {LINKLOCAL_MCAST}",
+    timeout=10,
+)
+wait_learned_remotes(
+    "r0", "smf-r0", R0_PEERS,
+    f"r0 does not learn the {LINKLOCAL_MCAST} entry as a peer",
+)
+
+# A peer entry mapped to the router's own underlay address is not a
+# usable tunnel destination.
+r1 = ROUTERS["r1"]
+step(
+    "r0",
+    f"ip neigh replace {r1['overlay']} lladdr {ROUTERS['r0']['underlay']} "
+    f"nud noarp dev {GRE_DEV}",
+)
+wait_learned_remotes(
+    "r0", "smf-r0", R0_PEERS - {r1["underlay"]},
+    f"r0 drops r1 when {r1['overlay']} maps to r0's own underlay address",
+)
+step(
+    "r0",
+    f"ip neigh replace {r1['overlay']} lladdr {r1['underlay']} "
+    f"nud permanent dev {GRE_DEV}",
+)
+wait_learned_remotes(
+    "r0", "smf-r0", R0_PEERS,
+    f"r0 learns r1 again when {r1['overlay']} maps to {r1['underlay']}",
 )
 
 start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
