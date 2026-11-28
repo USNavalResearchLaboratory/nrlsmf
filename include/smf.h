@@ -537,17 +537,48 @@ class Smf
                 // command overwrites the tunnel remote address kept here,
                 // so it cannot tell point-to-point from multipoint.
                 // On multipoint GRE the previous hop is the per-packet
-                // outer GRE source, which nrlsmf reads from a raw GRE
-                // socket. The packet capture's link-layer source is not
-                // relied on: external devices have none, and some kernels
-                // report the inner IP source there instead.
-                void SetGreMultipoint(bool multipoint, bool groupRemote)
+                // outer GRE source. The packet capture reports it as the
+                // link-layer source, except on external devices, which
+                // have no link-layer header; nrlsmf reads the outer
+                // source of those from a raw GRE socket.
+                void SetGreMultipoint(bool multipoint, bool groupRemote, bool external)
                 {
                     gre_multipoint = multipoint;
                     gre_group_remote = groupRemote;
+                    gre_external = external;
                 }
                 bool IsMultipointGre() const
                     {return gre_multipoint;}
+                // What the kernel matches an inbound GRE packet against
+                // to deliver it to this device: the tunnel endpoints (0
+                // is a wildcard) and the input key, in network byte order.
+                void SetGreRxMatch(UINT32 local, UINT32 remote, bool hasKey, UINT32 key)
+                {
+                    gre_rx_known = true;
+                    gre_rx_local = local;
+                    gre_rx_remote = remote;
+                    gre_rx_has_key = hasKey;
+                    gre_rx_key = key;
+                }
+                // True when the kernel delivers a GRE packet with this
+                // outer source, destination and key to this device (the
+                // rule of the kernel's tunnel lookup). An external device
+                // gets only what no other device matches.
+                bool GreRxMatches(UINT32 src, UINT32 dst, bool hasKey, UINT32 key) const
+                {
+                    if (!gre_rx_known || gre_external)
+                        return false;
+                    if (gre_rx_has_key ? (!hasKey || (key != gre_rx_key)) : hasKey)
+                        return false;
+                    if (0xe0 == (*((const UINT8*)&gre_rx_remote) & 0xf0))
+                        return dst == gre_rx_remote;  // multicast group remote
+                    if ((0 != gre_rx_remote) && (src != gre_rx_remote))
+                        return false;
+                    return (0 == gre_rx_local) || (dst == gre_rx_local);
+                }
+                // External (collect_md) GRE device.
+                bool IsExternalGre() const
+                    {return gre_external;}
                 // Kernel GRE remote is a multicast group (one send reaches
                 // every neighbor).
                 bool HasGreGroupRemote() const
@@ -845,6 +876,12 @@ class Smf
                 bool                                  kernel_gre;    // IFACE_GRE even with no mapped endpoints
                 bool                                  gre_multipoint;   // kernel GRE device is multipoint
                 bool                                  gre_group_remote; // kernel GRE remote is a multicast group
+                bool                                  gre_external;     // kernel GRE device is external (collect_md)
+                bool                                  gre_rx_known;     // the gre_rx values below are set
+                bool                                  gre_rx_has_key;   // kernel GRE device has an input key
+                UINT32                                gre_rx_local;     // kernel GRE local, network order (0: any)
+                UINT32                                gre_rx_remote;    // kernel GRE remote, network order (0: any)
+                UINT32                                gre_rx_key;       // kernel GRE input key, network order
                 ProtoAddressList                      tunnel_neighbors; // outer GRE sources seen on receive
                 ProtoAddressList                      learned_overlays;  // overlay neigh dst -> underlay (userData)
                 ProtoAddress                          ip_addr;       // used as source addr for nrlsmf IPIP encapsulation

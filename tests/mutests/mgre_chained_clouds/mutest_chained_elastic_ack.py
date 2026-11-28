@@ -30,13 +30,7 @@ Expected acknowledgements, per cloud (acker -> relay):
   cloud3  E -> D
   cloud4  F -> E
 
-Phases
-------
-1. Normal operation.
-2. NRLSMF_TEST_CAPTURE_INNER_SRC=1: the packet capture reports the inner
-   IP source as a packet's source on GRE devices, as some kernels do.
-
-Each phase checks, per cloud:
+The checks, per cloud:
 * on the wire (captured on the cloud's underlay router): every EM_ACK's
   outer source is an expected acker, its outer destination is that
   acker's relay (the underlay group on cloud2), it names that relay as
@@ -407,7 +401,6 @@ wait_step(
 )
 
 run_phase("normal", "")
-run_phase("inner-capture-src", "NRLSMF_TEST_CAPTURE_INNER_SRC=1")
 
 section("Cleanup")
 

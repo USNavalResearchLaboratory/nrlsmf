@@ -55,6 +55,10 @@
 #include <unistd.h>
 #ifdef LINUX
 #include <linux/neighbour.h>
+#include <linux/filter.h>
+#include <linux/if_tunnel.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
 #endif
 #include <set>
 #include <sstream>
@@ -84,10 +88,23 @@
 // fields are cleared before the hash: the capture and the raw copy can
 // differ there. Oldest match first, so identical copies relayed by two
 // neighbors pair up in arrival order.
+//
+// The raw socket also keeps copies of what the other GRE devices receive.
+// Lookup() passes over a copy whose outer addresses and key the kernel
+// matches to another device, each of those devices discards its own copy
+// (Discard()), and an entry nobody claims expires, so a copy from one
+// device is not taken for another's.
+//
+// A socket filter keeps only the packets nrlsmf needs a previous hop for:
+// inner IPv4 multicast outside 224.0.0.0/24, elastic multicast control
+// (224.0.0.55, or UDP to the elastic port), and inner unicast only while
+// unicast forwarding or adaptive routing is on. The kernel drops the
+// rest before decapsulating them, so GRO still runs for them; every
+// packet the socket keeps a copy of skips GRO.
 class GreOuterSourceCache
 {
     public:
-        GreOuterSourceCache() : fd(-1), next(0)
+        GreOuterSourceCache() : fd(-1), next(0), keep_unicast(false)
             {memset(ring, 0, sizeof(ring));}
         ~GreOuterSourceCache()
             {Close();}
@@ -110,6 +127,11 @@ class GreOuterSourceCache
                 Close();
                 return false;
             }
+            if (!AttachFilter())
+            {
+                Close();
+                return false;
+            }
             int rcvbuf = 1024 * 1024;
             setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
             return true;
@@ -124,37 +146,241 @@ class GreOuterSourceCache
         }
         bool IsOpen() const
             {return fd >= 0;}
-        // Find the outer source of the inner IPv4 packet "inner".
-        bool Lookup(const UINT8* inner, unsigned int innerLen, ProtoAddress& outerSrc)
+        // Read the raw socket's queued copies into the ring.
+        void Drain()
+        {
+            UINT8 buf[RAW_MAX];
+            for (;;)
+            {
+                ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+                if (n < 0)
+                {
+                    if (EINTR == errno)
+                        continue;
+                    if ((EAGAIN != errno) && (EWOULDBLOCK != errno))
+                        PLOG(PL_WARN, "GreOuterSourceCache::Drain() recv() error: %s\n",
+                             GetErrorString());
+                    return;
+                }
+                // Outer IPv4 header, then the GRE header.
+                if ((n < 20) || (4 != (buf[0] >> 4)) || (47 != buf[9]))
+                    continue;
+                unsigned int ihl = 4 * (buf[0] & 0x0f);
+                if ((unsigned int)n < ihl + 4)
+                    continue;
+                const UINT8* gre = buf + ihl;
+                if (0 != (gre[1] & 0x07))  // GRE version 0 only
+                    continue;
+                if ((0x08 != gre[2]) || (0x00 != gre[3]))  // inner IPv4 only
+                    continue;
+                unsigned int greLen = 4;
+                if (0 != (gre[0] & 0x80)) greLen += 4;  // checksum
+                if (0 != (gre[0] & 0x20)) greLen += 4;  // key
+                if (0 != (gre[0] & 0x10)) greLen += 4;  // sequence
+                if ((unsigned int)n <= ihl + greLen)
+                    continue;
+                const UINT8* inner = gre + greLen;
+                unsigned int innerLen = (unsigned int)n - ihl - greLen;
+                unsigned int matchLen = MatchLen(inner, innerLen);
+                Entry& e = ring[next];
+                e.valid = true;
+                e.len = matchLen;
+                e.hash = Hash(inner, matchLen);
+                e.time = NowMsec();
+                memcpy(&e.src, buf + 12, 4);
+                memcpy(&e.dst, buf + 16, 4);
+                e.has_key = (0 != (gre[0] & 0x20));
+                e.key = 0;
+                if (e.has_key)  // the key follows the optional checksum
+                    memcpy(&e.key, gre + ((0 != (gre[0] & 0x80)) ? 8 : 4), 4);
+                next = (next + 1) % RING_SIZE;
+            }
+        }
+        // Keep inner unicast too (unicast forwarding or adaptive routing).
+        void SetKeepUnicast(bool keep)
+        {
+            if (keep == keep_unicast)
+                return;
+            keep_unicast = keep;
+            if ((fd >= 0) && !AttachFilter())
+            {
+                // The old filter stays attached, so keep the rule that matches it.
+                keep_unicast = !keep;
+                PLOG(PL_WARN, "GreOuterSourceCache::SetKeepUnicast() warning: filter not updated\n");
+            }
+        }
+        // The capture's inner IPv4 packet is one the filter keeps (the same
+        // rule as AttachFilter()), so the raw socket may hold its outer
+        // source.
+        bool Keeps(const UINT8* inner, unsigned int innerLen) const
+        {
+            if ((fd < 0) || (NULL == inner) || (innerLen < 20) || (4 != (inner[0] >> 4)))
+                return false;
+            UINT32 dst = ((UINT32)inner[16] << 24) | ((UINT32)inner[17] << 16) |
+                         ((UINT32)inner[18] << 8) | inner[19];
+            if (0xe0000000 == (dst & 0xf0000000))
+                return (0xe0000000 != (dst & 0xffffff00)) || (ELASTIC_GROUP == dst);
+            if (keep_unicast)
+                return true;
+            if ((17 != inner[9]) || (0 != ((((unsigned int)inner[6] << 8) | inner[7]) & 0x1fff)))
+                return false;
+            unsigned int ihl = 4u * (inner[0] & 0x0f);
+            if (innerLen < ihl + 4)
+                return false;
+            return ELASTIC_UDP_PORT == (((unsigned int)inner[ihl + 2] << 8) | inner[ihl + 3]);
+        }
+        // True when another GRE device receives the packets with this
+        // outer source, destination and key (network byte order).
+        typedef bool (OwnerCheck)(UINT32 outerSrc, UINT32 outerDst, bool hasKey, UINT32 key,
+                                  void* userData);
+        // Find the outer source of the inner IPv4 packet "inner". Copies
+        // that "ownedElsewhere" claims are left for their own device.
+        bool Lookup(const UINT8* inner, unsigned int innerLen, ProtoAddress& outerSrc,
+                    OwnerCheck* ownedElsewhere = NULL, void* userData = NULL)
         {
             if (fd < 0)
                 return false;
             Drain();
             unsigned int matchLen = MatchLen(inner, innerLen);
             UINT32 hash = Hash(inner, matchLen);
+            unsigned long long now = NowMsec();
             // Oldest first: start just after the newest entry.
             for (unsigned int i = 0; i < RING_SIZE; i++)
             {
                 Entry& e = ring[(next + i) % RING_SIZE];
-                if (e.valid && (e.len == matchLen) && (e.hash == hash))
+                if (!e.valid)
+                    continue;
+                if ((now - e.time) > MAX_AGE_MSEC)
                 {
                     e.valid = false;
-                    outerSrc.SetRawHostAddress(ProtoAddress::IPv4, (const char*)e.src, 4);
-                    return true;
+                    continue;
                 }
+                if ((e.len != matchLen) || (e.hash != hash))
+                    continue;
+                if ((NULL != ownedElsewhere) &&
+                    ownedElsewhere(e.src, e.dst, e.has_key, e.key, userData))
+                    continue;
+                e.valid = false;
+                outerSrc.SetRawHostAddress(ProtoAddress::IPv4, (const char*)&e.src, 4);
+                return true;
             }
             return false;
+        }
+        // Drop the copy of "inner" that arrived from "outerSrc": another
+        // GRE device captured it and already knows its outer source.
+        // The caller drains the raw socket first.
+        void Discard(const UINT8* inner, unsigned int innerLen, const ProtoAddress& outerSrc)
+        {
+            if ((fd < 0) || (ProtoAddress::IPv4 != outerSrc.GetType()))
+                return;
+            unsigned int matchLen = MatchLen(inner, innerLen);
+            UINT32 hash = Hash(inner, matchLen);
+            for (unsigned int i = 0; i < RING_SIZE; i++)
+            {
+                Entry& e = ring[(next + i) % RING_SIZE];
+                if (e.valid && (e.len == matchLen) && (e.hash == hash) &&
+                    (0 == memcmp(&e.src, outerSrc.GetRawHostAddress(), 4)))
+                {
+                    e.valid = false;
+                    return;
+                }
+            }
         }
 
     private:
         enum {RING_SIZE = 1024, HASH_BYTES = 64, RAW_MAX = 9216};
+        // The capture of a packet follows its raw copy at once, so a copy
+        // this old was never claimed.
+        enum {MAX_AGE_MSEC = 2000};
+        // Elastic multicast control (ElasticMsg::ELASTIC_ADDR and
+        // ELASTIC_PORT), kept in every build so the rule stays one rule.
+        enum {ELASTIC_GROUP = 0xe0000037, ELASTIC_UDP_PORT = 5555};
+        // Instruction numbers in the comments; ACCEPT is 51, REJECT 52.
+        // Offsets are into the outer IPv4 header (raw socket).
+        bool AttachFilter()
+        {
+            struct sock_filter code[] =
+            {
+                BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0),                  //  0 X = outer IHL
+                BPF_STMT(BPF_LD | BPF_B | BPF_IND, 1),                   //  1 GRE version
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x07),               //  2
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 48),           //  3 else REJECT
+                BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2),                   //  4 GRE protocol
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x0800, 0, 46),      //  5 IPv4, else REJECT
+                BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                   //  6 GRE flags
+                BPF_STMT(BPF_ST, 0),                                     //  7 M[0] = flags
+                BPF_STMT(BPF_MISC | BPF_TXA, 0),                         //  8
+                BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 4),                  //  9
+                BPF_STMT(BPF_ST, 1),                                     // 10 M[1] = inner offset
+                BPF_STMT(BPF_LD | BPF_MEM, 0),                           // 11
+                BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x80, 0, 3),        // 12 checksum present
+                BPF_STMT(BPF_LD | BPF_MEM, 1),                           // 13
+                BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 4),                  // 14
+                BPF_STMT(BPF_ST, 1),                                     // 15
+                BPF_STMT(BPF_LD | BPF_MEM, 0),                           // 16
+                BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x20, 0, 3),        // 17 key present
+                BPF_STMT(BPF_LD | BPF_MEM, 1),                           // 18
+                BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 4),                  // 19
+                BPF_STMT(BPF_ST, 1),                                     // 20
+                BPF_STMT(BPF_LD | BPF_MEM, 0),                           // 21
+                BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x10, 0, 3),        // 22 sequence present
+                BPF_STMT(BPF_LD | BPF_MEM, 1),                           // 23
+                BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 4),                  // 24
+                BPF_STMT(BPF_ST, 1),                                     // 25
+                BPF_STMT(BPF_LDX | BPF_MEM, 1),                          // 26 X = inner offset
+                BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                   // 27 inner version
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0),               // 28
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x40, 0, 22),        // 29 else REJECT
+                BPF_STMT(BPF_LD | BPF_W | BPF_IND, 16),                  // 30 inner destination
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0000000),         // 31
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xe0000000, 0, 5),   // 32 multicast, else 38
+                BPF_STMT(BPF_LD | BPF_W | BPF_IND, 16),                  // 33
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xffffff00),         // 34
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xe0000000, 0, 15),  // 35 not link-local: ACCEPT
+                BPF_STMT(BPF_LD | BPF_W | BPF_IND, 16),                  // 36
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ELASTIC_GROUP, 13, 14), // 37 ACCEPT or REJECT
+                BPF_STMT(BPF_LD | BPF_IMM, keep_unicast ? 1u : 0u),      // 38 unicast
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 11),           // 39 kept: ACCEPT
+                BPF_STMT(BPF_LD | BPF_B | BPF_IND, 9),                   // 40 inner protocol
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17, 0, 10),          // 41 UDP, else REJECT
+                BPF_STMT(BPF_LD | BPF_H | BPF_IND, 6),                   // 42 fragment offset
+                BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x1fff, 8, 0),      // 43 later fragment: REJECT
+                BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                   // 44 inner IHL
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0f),               // 45
+                BPF_STMT(BPF_ALU | BPF_LSH | BPF_K, 2),                  // 46
+                BPF_STMT(BPF_ALU | BPF_ADD | BPF_X, 0),                  // 47
+                BPF_STMT(BPF_MISC | BPF_TAX, 0),                         // 48 X = UDP offset
+                BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2),                   // 49 UDP destination port
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ELASTIC_UDP_PORT, 0, 1),  // 50
+                BPF_STMT(BPF_RET | BPF_K, 0xffff),                       // 51 ACCEPT
+                BPF_STMT(BPF_RET | BPF_K, 0),                            // 52 REJECT
+            };
+            struct sock_fprog prog = {(unsigned short)(sizeof(code) / sizeof(code[0])), code};
+            if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) < 0)
+            {
+                PLOG(PL_ERROR, "GreOuterSourceCache::AttachFilter() error: %s\n", GetErrorString());
+                return false;
+            }
+            return true;
+        }
         struct Entry
         {
-            bool         valid;
-            unsigned int len;
-            UINT32       hash;
-            UINT8        src[4];
+            bool               valid;
+            unsigned int       len;
+            UINT32             hash;
+            unsigned long long time;  // NowMsec() when read from the socket
+            // Outer header fields, in network byte order.
+            UINT32             src;
+            UINT32             dst;
+            bool               has_key;
+            UINT32             key;
         };
+        static unsigned long long NowMsec()
+        {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return (unsigned long long)ts.tv_sec * 1000ULL + (unsigned long long)ts.tv_nsec / 1000000ULL;
+        }
         // IPv4 total length when it fits. A capture can be longer than the
         // packet the raw socket saved (padding after the IP payload).
         static unsigned int MatchLen(const UINT8* data, unsigned int len)
@@ -201,59 +427,17 @@ class GreOuterSourceCache
             }
             return h;
         }
-        void Drain()
-        {
-            UINT8 buf[RAW_MAX];
-            for (;;)
-            {
-                ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
-                if (n < 0)
-                {
-                    if (EINTR == errno)
-                        continue;
-                    if ((EAGAIN != errno) && (EWOULDBLOCK != errno))
-                        PLOG(PL_WARN, "GreOuterSourceCache::Drain() recv() error: %s\n",
-                             GetErrorString());
-                    return;
-                }
-                // Outer IPv4 header, then the GRE header.
-                if ((n < 20) || (4 != (buf[0] >> 4)) || (47 != buf[9]))
-                    continue;
-                unsigned int ihl = 4 * (buf[0] & 0x0f);
-                if ((unsigned int)n < ihl + 4)
-                    continue;
-                const UINT8* gre = buf + ihl;
-                if (0 != (gre[1] & 0x07))  // GRE version 0 only
-                    continue;
-                if ((0x08 != gre[2]) || (0x00 != gre[3]))  // inner IPv4 only
-                    continue;
-                unsigned int greLen = 4;
-                if (0 != (gre[0] & 0x80)) greLen += 4;  // checksum
-                if (0 != (gre[0] & 0x20)) greLen += 4;  // key
-                if (0 != (gre[0] & 0x10)) greLen += 4;  // sequence
-                if ((unsigned int)n <= ihl + greLen)
-                    continue;
-                const UINT8* inner = gre + greLen;
-                unsigned int innerLen = (unsigned int)n - ihl - greLen;
-                unsigned int matchLen = MatchLen(inner, innerLen);
-                Entry& e = ring[next];
-                e.valid = true;
-                e.len = matchLen;
-                e.hash = Hash(inner, matchLen);
-                memcpy(e.src, buf + 12, 4);
-                next = (next + 1) % RING_SIZE;
-            }
-        }
 
         int          fd;
         unsigned int next;   // slot for the next entry (also the oldest)
+        bool         keep_unicast;
         Entry        ring[RING_SIZE];
 };  // end class GreOuterSourceCache
 #endif // LINUX
 
 // Test hooks, read once from the environment (both off by default):
 //  NRLSMF_TEST_CAPTURE_INNER_SRC=1  treat the packet capture's source on a
-//      GRE device as the inner IP source, as some kernels report it.
+//      GRE device as the inner IP source.
 //  NRLSMF_TEST_NO_GRE_OUTER_SOCKET=1  do not open the raw GRE socket used
 //      to read outer GRE sources.
 static bool TestEnvFlag(const char* name)
@@ -442,6 +626,12 @@ class SmfApp : public ProtoApp
         bool JoinElasticAckGroup(Smf::Interface& iface, const char* ifaceName);
         bool LeaveUnderlayGroup(const ProtoAddress& groupAddr, const char* ifaceName);
         bool GreDeviceIsUnicastMgre(Smf::Interface& iface);
+#ifdef LINUX
+        // GreOuterSourceCache::OwnerCheck: a GRE device other than the
+        // external one receives the packets with this outer header.
+        static bool GreDeviceOwnsOuter(UINT32 outerSrc, UINT32 outerDst, bool hasKey, UINT32 key,
+                                       void* userData);
+#endif // LINUX
         bool MaybeEnableUnderlayGreDemux(const ProtoAddress& groupAddr);
         bool EnableUnderlayGreDemux(const ProtoAddress& groupAddr, const char* ifaceName);
         void OnUnderlayGreCapture(ProtoChannel&              theChannel,
@@ -4774,16 +4964,36 @@ void SmfApp::MarkKernelGre(Smf::Interface& iface)
     // hop. Every other GRE device needs the per-packet outer source.
     bool multipoint = collectMd || !remote.IsValid() || !remote.IsUnicast();
     bool groupRemote = !collectMd && remote.IsValid() && remote.IsMulticast();
-    iface.SetGreMultipoint(multipoint, groupRemote);
+    iface.SetGreMultipoint(multipoint, groupRemote, collectMd);
 #ifdef LINUX
-    if (multipoint && !gre_outer_cache.IsOpen() && TestNoGreOuterSocket())
+    // The endpoints and input key the kernel matches inbound GRE against,
+    // to tell this device's packets from an external device's.
+    struct ip_tunnel_parm parm;
+    struct ifreq ifr;
+    memset(&parm, 0, sizeof(parm));
+    memset(&ifr, 0, sizeof(ifr));
+    ifr.ifr_data = (char*)&parm;
+    int tunFd = socket(AF_INET, SOCK_DGRAM, 0);
+    if ((tunFd >= 0) && (NULL != if_indextoname(iface.GetIndex(), ifr.ifr_name)) &&
+        (0 == ioctl(tunFd, SIOCGETTUNNEL, &ifr)))
+        iface.SetGreRxMatch(parm.iph.saddr, parm.iph.daddr, 0 != (parm.i_flags & GRE_KEY), parm.i_key);
+    else if (!collectMd)
+        PLOG(PL_WARN, "nrlsmf: warning: cannot read GRE tunnel parameters of %s: %s\n",
+             iface.GetNameStr(), GetErrorString());
+    if (tunFd >= 0)
+        close(tunFd);
+    // Only an external device needs the raw GRE socket: on the others the
+    // packet capture reports the outer source. The socket gets a copy of
+    // every inbound GRE packet, which makes the kernel skip GRO on them.
+    if (collectMd && !gre_outer_cache.IsOpen() && TestNoGreOuterSocket())
     {
         PLOG(PL_WARN, "nrlsmf: test: not reading outer GRE sources for %s\n", iface.GetNameStr());
     }
-    else if (multipoint && !gre_outer_cache.IsOpen())
+    else if (collectMd && !gre_outer_cache.IsOpen())
     {
+        gre_outer_cache.SetKeepUnicast(smf.GetUnicastEnabled() || smf.GetAdaptiveRouting());
         if (gre_outer_cache.Open())
-            PLOG(PL_INFO, "nrlsmf: reading outer GRE sources for multipoint GRE device %s\n",
+            PLOG(PL_INFO, "nrlsmf: reading outer GRE sources for external GRE device %s\n",
                  iface.GetNameStr());
         else
             PLOG(PL_WARN, "nrlsmf: warning: cannot read outer GRE sources for %s; "
@@ -4873,6 +5083,22 @@ bool SmfApp::GreDeviceIsUnicastMgre(Smf::Interface& iface)
         return true;
     return kernRemote.IsUnicast();
 }  // end SmfApp::GreDeviceIsUnicastMgre()
+
+#ifdef LINUX
+bool SmfApp::GreDeviceOwnsOuter(UINT32 outerSrc, UINT32 outerDst, bool hasKey, UINT32 key,
+                                void* userData)
+{
+    SmfApp* app = static_cast<SmfApp*>(userData);
+    Smf::InterfaceList::Iterator iterator(app->smf.AccessInterfaceList());
+    Smf::Interface* iface;
+    while (NULL != (iface = iterator.GetNextInterface()))
+    {
+        if (iface->GreRxMatches(outerSrc, outerDst, hasKey, key))
+            return true;
+    }
+    return false;
+}  // end SmfApp::GreDeviceOwnsOuter()
+#endif // LINUX
 
 bool SmfApp::MaybeEnableUnderlayGreDemux(const ProtoAddress& groupAddr)
 {
@@ -8523,20 +8749,41 @@ void SmfApp::OnPktCapture(ProtoChannel&              theChannel,
                 ethPkt.SetPayloadLength(numBytes);
                 numBytes += 14;
             }
-            // Multipoint GRE: look up the outer source the raw GRE socket
+            // External GRE: look up the outer source the raw GRE socket
             // saw for this packet (the previous hop on the tunnel).
             ProtoAddress outerSrc;
             bool haveOuterSrc = false;
 #ifdef LINUX
             Smf::Interface* capIface = reinterpret_cast<Smf::Interface*>((void*)cap.GetUserData());
-            if ((ProtoNet::IFACE_GRE == cap.GetInterfaceType()) &&
-                (NULL != capIface) && capIface->IsMultipointGre())
+            if ((ProtoNet::IFACE_GRE == cap.GetInterfaceType()) && gre_outer_cache.IsOpen())
             {
-                haveOuterSrc = gre_outer_cache.Lookup((const UINT8*)ethBuffer + 14,
-                                                      numBytes - 14, outerSrc);
-                if (!haveOuterSrc)
-                    PLOG(PL_DEBUG, "SmfApp::OnPktCapture() %s: outer GRE source not found\n",
-                         capIface->GetNameStr());
+                // The raw socket also gets copies of what other GRE devices
+                // receive, so every GRE capture drains it.
+                gre_outer_cache.Drain();
+                const UINT8* inner = (const UINT8*)ethBuffer + 14;
+                if ((NULL != capIface) && capIface->IsExternalGre())
+                {
+                    gre_outer_cache.SetKeepUnicast(smf.GetUnicastEnabled() || smf.GetAdaptiveRouting());
+                    // Packets the raw socket's filter drops have no outer source.
+                    if (gre_outer_cache.Keeps(inner, numBytes - 14))
+                    {
+                        haveOuterSrc = gre_outer_cache.Lookup(inner, numBytes - 14, outerSrc,
+                                                              GreDeviceOwnsOuter, this);
+                        if (!haveOuterSrc)
+                            PLOG(PL_DEBUG, "SmfApp::OnPktCapture() %s: outer GRE source not found\n",
+                                 capIface->GetNameStr());
+                    }
+                }
+                else if (gre_outer_cache.Keeps(inner, numBytes - 14))
+                {
+                    // This device has the outer source already, so its
+                    // raw copy must not be left for an external device.
+                    const ProtoAddress& configured = cap.GetTunnelRemoteAddr();
+                    if (configured.IsValid() && configured.IsUnicast())
+                        gre_outer_cache.Discard(inner, numBytes - 14, configured);
+                    else
+                        gre_outer_cache.Discard(inner, numBytes - 14, cap.GetPacketRemoteAddr());
+                }
             }
 #endif // LINUX
             PLOG(PL_DETAIL, "SmfApp::OnPktCapture() calling HandleInboundPacket\n");
@@ -8848,11 +9095,12 @@ void SmfApp::HandleIGMP(ProtoPktIGMP igmpMsg, Smf::Interface& iface, bool inboun
     }
 }  // end SmfApp::HandleIGMP()
 
-// Some kernels report the inner IP source as the link-layer source of a
-// packet captured on a GRE device, instead of the outer GRE source. Accept
-// the captured source as the previous hop only when it is not the inner
-// source, or when it is a known peer on this tunnel (a neighbor that
-// originated the packet itself).
+// The packet capture on a GRE device reports the outer GRE source as the
+// link-layer source. In case it reports the inner IP source instead (the
+// NRLSMF_TEST_CAPTURE_INNER_SRC test hook does), accept the captured
+// source as the previous hop only when it is not the inner source, or
+// when it is a known peer on this tunnel (a neighbor that originated the
+// packet itself).
 bool SmfApp::CaptureSourceIsOuter(Smf::Interface& iface, const ProtoAddress& capSrc,
                                   ProtoPktETH& ethPkt)
 {
@@ -8919,9 +9167,9 @@ bool SmfApp::HandleInboundPacket(UINT32* alignedBuffer, unsigned int numBytes, P
     {
         // The previous hop is the outer GRE source of this packet:
         //  - a caller that parsed the outer header passes it (underlay
-        //    multicast demux, or the raw GRE socket on multipoint GRE);
+        //    multicast demux, or the raw GRE socket on external GRE);
         //  - point-to-point GRE has exactly one unicast remote;
-        //  - as a last resort, the source the packet capture reports.
+        //  - otherwise, the source the packet capture reports.
         // A wildcard (0.0.0.0) or multicast-group remote is never a
         // previous hop: every neighbor on the tunnel would share it.
         const ProtoAddress& configured = srcCap.GetTunnelRemoteAddr();

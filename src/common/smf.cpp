@@ -87,6 +87,12 @@ Smf::Interface::Interface(unsigned int ifIndex, const char *ifName)
     kernel_gre = false;
     gre_multipoint = false;
     gre_group_remote = false;
+    gre_external = false;
+    gre_rx_known = false;
+    gre_rx_has_key = false;
+    gre_rx_local = 0;
+    gre_rx_remote = 0;
+    gre_rx_key = 0;
 }
 
 Smf::Interface::~Interface()

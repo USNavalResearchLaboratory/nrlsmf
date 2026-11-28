@@ -59,9 +59,8 @@ cloud's relay: B -> A, B2 -> B and C -> B2 (the NHRP hub, not B), C2/D -> C
 (sent to the underlay group, applied only by C), E -> D, F -> E. It checks
 the GRE destination and the named relay on the wire at each underlay router,
 the selected upstream on each acknowledging router, and FORWARD with the
-right downstream relays on each relay. It repeats with
-`NRLSMF_TEST_CAPTURE_INNER_SRC=1` (packet capture reports the inner IP
-source, as some kernels do). Both tests share `chained_build.py`.
+right downstream relays on each relay. Both tests share
+`chained_build.py`.
 
 ## Run
 

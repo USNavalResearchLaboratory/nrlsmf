@@ -35,28 +35,26 @@ Phases
 ------
 1. Normal operation.
 2. NRLSMF_TEST_CAPTURE_INNER_SRC=1: the packet capture reports the inner
-   IP source as a packet's source on the GRE device, as some kernels do.
-   nrlsmf must still identify each previous hop from the outer header.
-3. NRLSMF_TEST_CAPTURE_INNER_SRC=1 and NRLSMF_TEST_NO_GRE_OUTER_SOCKET=1:
-   nrlsmf has no way to learn the previous hop. EM_ACKs then go to every
-   peer and name no relay. Relays must still reach FORWARD, and no EM_ACK
-   may be encapsulated toward a flow source.
-4. GRE protected by IPsec: ESP in transport mode between every pair of
-   routers, for GRE only. nrlsmf's raw GRE socket only sees GRE after
-   the kernel has removed ESP, so it must still learn each previous hop
+   IP source as a packet's source on the GRE device. nrlsmf then has no
+   way to learn the previous hop. EM_ACKs then go to every peer and name
+   no relay. Relays must still reach FORWARD, and no EM_ACK may be
+   encapsulated toward a flow source.
+3. GRE protected by IPsec: ESP in transport mode between every pair of
+   routers, for GRE only. The packet capture only sees GRE after the
+   kernel has removed ESP, so nrlsmf must still learn each previous hop
    from the outer header. u0 sees only ESP, so this phase checks the
    routers' state and the traffic, and that no plain GRE crosses u0.
 
 Each phase checks, for every flow:
 * on the wire (captured on u0): every EM_ACK's outer source is the
   acknowledging router, its outer destination is the flow's relay (every
-  peer in phase 3), and it names that relay as its upstream address
-  (0.0.0.0 in phase 3). No EM_ACK goes to a flow source or an overlay
+  peer in phase 2), and it names that relay as its upstream address
+  (0.0.0.0 in phase 2). No EM_ACK goes to a flow source or an overlay
   address. Routers without members send none.
 * on each member router: the flow's selected source is gre1 with the
-  relay's underlay as its upstream address (phases 1 and 2).
+  relay's underlay as its upstream address (phases 1 and 3).
 * on the relay: gre1 is FORWARD because of an EM_ACK, and its downstream
-  relays are exactly the acknowledging routers (phases 1 and 2).
+  relays are exactly the acknowledging routers (phases 1 and 3).
 * traffic: members receive 8 pps; non-member hosts get at most 1 pps.
 """
 
@@ -636,10 +634,9 @@ for group, flow in FLOWS.items():
 # ---------------------------------------------------------------------
 
 run_phase("normal", "", relay_known=True)
-run_phase("inner-capture-src", "NRLSMF_TEST_CAPTURE_INNER_SRC=1", relay_known=True)
 run_phase(
     "no-prev-hop",
-    "NRLSMF_TEST_CAPTURE_INNER_SRC=1 NRLSMF_TEST_NO_GRE_OUTER_SOCKET=1",
+    "NRLSMF_TEST_CAPTURE_INNER_SRC=1",
     relay_known=False,
 )
 
