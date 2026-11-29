@@ -59,7 +59,10 @@
 #include <linux/if_tunnel.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
+#include <netpacket/packet.h>
+#include <net/ethernet.h>
 #endif
+#include <map>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -433,6 +436,109 @@ class GreOuterSourceCache
         bool         keep_unicast;
         Entry        ring[RING_SIZE];
 };  // end class GreOuterSourceCache
+
+// For "linkLocalReplicate": a packet socket on one GRE device that reads the
+// link-local IPv4 multicast (224.0.0.0/24) this host sends there. The
+// device's packet capture binds to IPv4, and such a socket never sees
+// outgoing packets, so this one binds to every protocol and its filter
+// keeps only outgoing IPv4 to 224.0.0.0/24. It also sends the copies:
+// the kernel does not hand a packet socket what that socket sent, so a
+// copy is never read back and copied again.
+class LinkLocalTxTap : public ProtoChannel
+{
+    public:
+        LinkLocalTxTap(unsigned int ifIndex) : if_index(ifIndex) {}
+        ~LinkLocalTxTap()
+            {Close();}
+        unsigned int GetIfIndex() const
+            {return if_index;}
+        bool Open()
+        {
+            if (IsOpen())
+                return true;
+            // Protocol 0 receives nothing until bind() names the device and
+            // every protocol, so no other device's packets get in first.
+            descriptor = socket(PF_PACKET, SOCK_DGRAM, 0);
+            if (descriptor < 0)
+            {
+                PLOG(PL_ERROR, "LinkLocalTxTap::Open() socket() error: %s\n", GetErrorString());
+                descriptor = INVALID_HANDLE;
+                return false;
+            }
+            // Offsets are into the IPv4 header (SOCK_DGRAM).
+            struct sock_filter code[] =
+            {
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (__u32)(SKF_AD_OFF + SKF_AD_PKTTYPE)),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 0, 8),
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (__u32)(SKF_AD_OFF + SKF_AD_PROTOCOL)),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 0, 6),
+                BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 0),
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x40, 0, 3),
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xffffff00),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xe0000000, 1, 0),
+                BPF_STMT(BPF_RET | BPF_K, 0),
+                BPF_STMT(BPF_RET | BPF_K, 0xffff),
+            };
+            struct sock_fprog prog = {(unsigned short)(sizeof(code) / sizeof(code[0])), code};
+            struct sockaddr_ll addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sll_family = AF_PACKET;
+            addr.sll_protocol = htons(ETH_P_ALL);
+            addr.sll_ifindex = if_index;
+            int flags = fcntl(descriptor, F_GETFL, 0);
+            if ((setsockopt(descriptor, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) < 0) ||
+                (bind(descriptor, (struct sockaddr*)&addr, sizeof(addr)) < 0) ||
+                (flags < 0) || (fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) < 0))
+            {
+                PLOG(PL_ERROR, "LinkLocalTxTap::Open() setup error: %s\n", GetErrorString());
+                close(descriptor);
+                descriptor = INVALID_HANDLE;
+                return false;
+            }
+            return ProtoChannel::Open();
+        }
+        void Close()
+        {
+            ProtoChannel::Close();
+            if (INVALID_HANDLE != descriptor)
+            {
+                close(descriptor);
+                descriptor = INVALID_HANDLE;
+            }
+        }
+        // Next captured packet; false when there is none.
+        bool Recv(char* buffer, unsigned int& numBytes)
+        {
+            ssize_t n = recv(descriptor, buffer, numBytes, MSG_DONTWAIT);
+            if (n <= 0)
+            {
+                if ((n < 0) && (EAGAIN != errno) && (EWOULDBLOCK != errno) && (EINTR != errno))
+                    PLOG(PL_WARN, "LinkLocalTxTap::Recv() error: %s\n", GetErrorString());
+                return false;
+            }
+            numBytes = (unsigned int)n;
+            return true;
+        }
+        // Send an IPv4 packet on the device to one GRE peer (the outer
+        // destination the device's link-layer header gets).
+        bool SendTo(const char* ipData, unsigned int ipLen, const ProtoAddress& peer)
+        {
+            struct sockaddr_ll addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sll_family = AF_PACKET;
+            addr.sll_protocol = htons(ETH_P_IP);
+            addr.sll_ifindex = if_index;
+            addr.sll_halen = 4;
+            memcpy(addr.sll_addr, peer.GetRawHostAddress(), 4);
+            ssize_t n = sendto(descriptor, ipData, ipLen, 0, (struct sockaddr*)&addr, sizeof(addr));
+            return (n == (ssize_t)ipLen);
+        }
+
+    private:
+        unsigned int if_index;
+};  // end class LinkLocalTxTap
 #endif // LINUX
 
 // Test hooks, read once from the environment (both off by default):
@@ -587,6 +693,15 @@ class SmfApp : public ProtoApp
 
         static const unsigned int BUFFER_MAX;
 
+#ifdef LINUX
+        static bool LinkLocalReplicateApply(const Smf::Interface& iface);
+        void UpdateLinkLocalReplicate(Smf::Interface& iface);
+        bool EnableLinkLocalReplicate(Smf::Interface& iface);
+        void DisableLinkLocalReplicate(Smf::Interface& iface);
+        void OnLinkLocalTx(ProtoChannel&              theChannel,
+                           ProtoChannel::Notification notifyType);
+        void CopyLinkLocalToPeers(LinkLocalTxTap& tap, char* ipData, unsigned int ipLen);
+#endif // LINUX
         void OnPktCapture(ProtoChannel&              theChannel,
 	                      ProtoChannel::Notification notifyType);
 
@@ -735,6 +850,18 @@ class SmfApp : public ProtoApp
                     {return proto_detour;}
 #endif // _PROTO_DETOUR
 
+#ifdef LINUX
+                // linkLocalReplicate tap, owned here so it closes with the device
+                void SetLinkLocalTap(LinkLocalTxTap* tap)
+                {
+                    if (tap != link_local_tap)
+                        delete link_local_tap;
+                    link_local_tap = tap;
+                }
+                LinkLocalTxTap* GetLinkLocalTap() const
+                    {return link_local_tap;}
+#endif // LINUX
+
                 enum TxStatus {TX_OK, TX_BLOCK,TX_ERROR};
                 TxStatus SendFrame(char* frame, unsigned int frameLen);
                 bool SendGrePayload(ProtoCap& cap, char* frame, unsigned int frameLength, unsigned int& numBytes);
@@ -776,6 +903,9 @@ class SmfApp : public ProtoApp
 #ifdef _PROTO_DETOUR
                 ProtoDetour*                proto_detour;
 #endif // _PROTO_DETOUR
+#ifdef LINUX
+                LinkLocalTxTap*             link_local_tap;
+#endif // LINUX
 
                 // Used to enforce output rate limit, if applicable (TBD - support per-CidElement rate control?)
                 double                      tx_rate_limit;  // in _bytes_ per second (-1.0 means no limit)
@@ -888,6 +1018,10 @@ class SmfApp : public ProtoApp
         std::set<unsigned int>      elastic_ack_joined;     // ifaces already in 224.0.0.55
         ProtoAddressList            underlay_join_groups;   // ujoin group -> underlay ifindex
         ProtoCap*                   underlay_gre_cap;       // GRE-in-mcast capture (unicast mGRE only)
+#ifdef LINUX
+        std::map<unsigned int, bool> link_local_setting;          // per-device linkLocalReplicate on/off
+        bool                        link_local_default;            // linkLocalReplicate for other devices
+#endif // LINUX
         ProtoAddressList            underlay_gre_groups;    // groups that need capture demux
 #ifdef LINUX
         GreOuterSourceCache         gre_outer_cache;        // outer GRE source for collect_md devices
@@ -929,6 +1063,9 @@ SmfApp::InterfaceMechanism::InterfaceMechanism(Smf::Interface& iface, SmfPacket:
 #ifdef _PROTO_DETOUR
    proto_detour(NULL),
 #endif // _PROTO_DETOUR
+#ifdef LINUX
+   link_local_tap(NULL),
+#endif // LINUX
    tx_rate_limit(-1.0), serr_count(0)
 {
     tx_timer.SetRepeat(-1);
@@ -956,6 +1093,9 @@ void SmfApp::InterfaceMechanism::CloseDevice()
 
 void SmfApp::InterfaceMechanism::Close()
 {
+#ifdef LINUX
+    SetLinkLocalTap(NULL);
+#endif // LINUX
     CloseDevice();
 
 #ifdef _PROTO_DETOUR
@@ -1521,6 +1661,9 @@ SmfApp::SmfApp()
 #endif // ELASTIC_MCAST
    underlay_group_socket(ProtoSocket::UDP),
    underlay_gre_cap(NULL),
+#ifdef LINUX
+   link_local_default(false),
+#endif // LINUX
 #ifdef ADAPTIVE_ROUTING
    smart_controller(GetTimerMgr()),
 #endif  // ADAPTIVE_ROUTING
@@ -1632,6 +1775,7 @@ const char* const SmfApp::CMD_LIST[] =
     "-help",            "print help info an exit",
     "+idpd",            "{on | off}  : to do I-DPD when possible",
     "+igmpProxy",       "<ifaceList>  : mark interface(s) to send igmp joins for the groups we are interested to receive",
+    "+linkLocalReplicate",  "[<iface>,]{on | off}  : copy link-local multicast this router sends on mGRE device(s) to each mapped peer (default = off)",
     "+ihash",           "<algorithm> : to set ihash_only hash algorithm",
     "+instance",        "<instanceName> : sets our instance (control_pipe) name",
     "-ipv6",            "enable IPv6 support (must be first on command-line)",
@@ -4033,6 +4177,63 @@ bool SmfApp::OnCommand(const char* cmd, const char* val)
             iface->SetIgmpProxy(true);
         }
     }
+    else if (!strncmp("linkLocalReplicate", cmd, len))
+    {
+        // [<ifaceName>,]{on | off}
+        unsigned int ifaceIndex = 0;
+        const char* statePtr = strchr(val, ',');
+        if (NULL != statePtr)
+        {
+            char ifaceName[Smf::IF_NAME_MAX + 1];
+            size_t nameLen = statePtr - val;
+            if (nameLen > Smf::IF_NAME_MAX) nameLen = Smf::IF_NAME_MAX;
+            strncpy(ifaceName, val, nameLen);
+            ifaceName[nameLen] = '\0';
+            ifaceIndex = ProtoNet::GetInterfaceIndex(ifaceName);
+            if (0 == ifaceIndex)
+            {
+                PLOG(PL_ERROR, "OnCommand(linkLocalReplicate) error: invalid interface \"%s\"\n", ifaceName);
+                return false;
+            }
+            statePtr++;  // point past comma delimiter
+        }
+        else
+        {
+            statePtr = val;
+        }
+        bool state;
+        if (!strcmp("on", statePtr))
+        {
+            state = true;
+        }
+        else if (!strcmp("off", statePtr))
+        {
+            state = false;
+        }
+        else
+        {
+            PLOG(PL_ERROR, "OnCommand(linkLocalReplicate) error: invalid state \"%s\"\n", statePtr);
+            return false;
+        }
+#ifdef LINUX
+        if (0 != ifaceIndex)
+            link_local_setting[ifaceIndex] = state;
+        else
+            link_local_default = state;
+        // Apply to the devices this changes; others pick it up when added.
+        Smf::InterfaceList::Iterator iterator(smf.AccessInterfaceList());
+        Smf::Interface* iface;
+        while (NULL != (iface = iterator.GetNextItem()))
+        {
+            if ((0 != ifaceIndex) ? (iface->GetIndex() == ifaceIndex)
+                                  : (0 == link_local_setting.count(iface->GetIndex())))
+                UpdateLinkLocalReplicate(*iface);
+        }
+#else
+        if (state)
+            PLOG(PL_WARN, "OnCommand(linkLocalReplicate) warning: only supported on Linux\n");
+#endif // if/else LINUX
+    }
 #ifdef _PROTO_DETOUR
     else if (!strncmp("resequence", cmd, len))
     {
@@ -4999,6 +5200,7 @@ void SmfApp::MarkKernelGre(Smf::Interface& iface)
             PLOG(PL_WARN, "nrlsmf: warning: cannot read outer GRE sources for %s; "
                  "previous hop falls back to the packet capture\n", iface.GetNameStr());
     }
+    UpdateLinkLocalReplicate(iface);
 #endif // LINUX
 }  // end SmfApp::MarkKernelGre()
 
@@ -8694,6 +8896,128 @@ void SmfApp::OnPktOutput(ProtoChannel&              theChannel,
     }  // end while (vif.Read())
     //  (Also opportunity to do multicast mirror, etc)
 }  // end SmfApp::OnPktOutput()
+
+#ifdef LINUX
+// A multipoint GRE device with no remote at all: the kernel sends
+// link-local multicast there with the group as the outer destination.
+bool SmfApp::LinkLocalReplicateApply(const Smf::Interface& iface)
+{
+    return iface.IsKernelGre() && iface.IsMultipointGre() &&
+           !iface.HasGreGroupRemote() && !iface.IsExternalGre();
+}  // end SmfApp::LinkLocalReplicateApply()
+
+void SmfApp::UpdateLinkLocalReplicate(Smf::Interface& iface)
+{
+    std::map<unsigned int, bool>::const_iterator it = link_local_setting.find(iface.GetIndex());
+    bool state = (link_local_setting.end() != it) ? it->second : link_local_default;
+    if (state && LinkLocalReplicateApply(iface))
+        EnableLinkLocalReplicate(iface);
+    else
+        DisableLinkLocalReplicate(iface);
+}  // end SmfApp::UpdateLinkLocalReplicate()
+
+bool SmfApp::EnableLinkLocalReplicate(Smf::Interface& iface)
+{
+    InterfaceMechanism* mech = static_cast<InterfaceMechanism*>(iface.GetExtension());
+    if (NULL == mech)
+        return false;
+    if (NULL == mech->GetLinkLocalTap())
+    {
+        LinkLocalTxTap* tap = new LinkLocalTxTap(iface.GetIndex());
+        tap->SetNotifier(static_cast<ProtoChannel::Notifier*>(&dispatcher));
+        tap->SetListener(this, &SmfApp::OnLinkLocalTx);
+        if (!tap->Open())
+        {
+            PLOG(PL_WARN, "SmfApp::EnableLinkLocalReplicate() warning: cannot copy link-local "
+                 "multicast on %s: %s\n", iface.GetNameStr(), GetErrorString());
+            delete tap;
+            return false;
+        }
+        mech->SetLinkLocalTap(tap);
+        PLOG(PL_INFO, "nrlsmf: copying link-local multicast sent on %s to each mapped peer\n",
+             iface.GetNameStr());
+    }
+    iface.SetLinkLocalReplicate(true);
+    return true;
+}  // end SmfApp::EnableLinkLocalReplicate()
+
+void SmfApp::DisableLinkLocalReplicate(Smf::Interface& iface)
+{
+    iface.SetLinkLocalReplicate(false);
+    InterfaceMechanism* mech = static_cast<InterfaceMechanism*>(iface.GetExtension());
+    if ((NULL == mech) || (NULL == mech->GetLinkLocalTap()))
+        return;
+    mech->SetLinkLocalTap(NULL);
+    PLOG(PL_INFO, "nrlsmf: stopped copying link-local multicast sent on %s\n", iface.GetNameStr());
+}  // end SmfApp::DisableLinkLocalReplicate()
+
+void SmfApp::OnLinkLocalTx(ProtoChannel&              theChannel,
+                           ProtoChannel::Notification notifyType)
+{
+    if (ProtoChannel::NOTIFY_INPUT != notifyType)
+        return;
+    LinkLocalTxTap& tap = static_cast<LinkLocalTxTap&>(theChannel);
+    UINT32 alignedBuffer[BUFFER_MAX/sizeof(UINT32)];
+    for (;;)
+    {
+        unsigned int numBytes = sizeof(alignedBuffer);
+        if (!tap.Recv((char*)alignedBuffer, numBytes))
+            break;
+        CopyLinkLocalToPeers(tap, (char*)alignedBuffer, numBytes);
+    }
+}  // end SmfApp::OnLinkLocalTx()
+
+// "linkLocalReplicate": the kernel sends link-local multicast on a GRE device
+// with no remote using the group itself as the outer destination, and no
+// GRE device without a remote decapsulates that. Copy what this router
+// sends there to each mapped unicast peer: a unicast-outer copy is
+// decapsulated and delivered like any packet from that peer. Only
+// locally sent packets are copied, never received ones. 224.0.0.55 is
+// left out: nrlsmf already sends elastic acknowledgements per peer.
+void SmfApp::CopyLinkLocalToPeers(LinkLocalTxTap& tap, char* ipData, unsigned int ipLen)
+{
+    Smf::Interface* iface = smf.GetInterface(tap.GetIfIndex());
+    if ((NULL == iface) || !iface->GetLinkLocalReplicate() || iface->IsExternalGre())
+        return;
+    InterfaceMechanism* mech = static_cast<InterfaceMechanism*>(iface->GetExtension());
+    CidElement* elem = (NULL != mech) ? mech->GetPrincipalElement() : NULL;
+    if (NULL == elem)
+        return;
+    ProtoCap& cap = elem->GetProtoCap();
+    const ProtoAddress& deviceRemote = cap.GetTunnelRemoteAddr();
+    if (deviceRemote.IsValid() && !deviceRemote.IsUnspecified())
+        return;  // the kernel already sends to this device's one remote
+    ProtoPktIP ipPkt;
+    if (!ipPkt.InitFromBuffer(ipLen, (UINT32*)ipData, ipLen) || (4 != ipPkt.GetVersion()))
+        return;
+    ProtoPktIPv4 ip4Pkt(ipPkt);
+    ProtoAddress dstAddr, srcAddr;
+    ip4Pkt.GetDstAddr(dstAddr);
+    ip4Pkt.GetSrcAddr(srcAddr);
+    if (!dstAddr.IsMulticast() || !dstAddr.IsLinkLocal() || !smf.IsOwnAddress(srcAddr))
+        return;
+#ifdef ELASTIC_MCAST
+    if (dstAddr.HostIsEqual(ElasticAck::ELASTIC_ADDR))
+        return;
+#endif // ELASTIC_MCAST
+    ProtoAddressList dests;
+    smf.GetTunnelUnicastRemotes(iface->GetIndex(), dests);
+    ProtoAddressList::Iterator it(dests);
+    ProtoAddress peer;
+    while (it.GetNextAddress(peer))
+    {
+        if (!peer.IsUnicast() || (ProtoAddress::IPv4 != peer.GetType()) ||
+            peer.HostIsEqual(cap.GetTunnelLocalAddr()))
+            continue;
+        if (tap.SendTo(ipData, ip4Pkt.GetLength(), peer))
+            PLOG(PL_DETAIL, "SmfApp::CopyLinkLocalToPeers() %s: %s copy to %s\n",
+                 iface->GetNameStr(), dstAddr.GetHostString(), peer.GetHostString());
+        else
+            PLOG(PL_WARN, "SmfApp::CopyLinkLocalToPeers() %s: copy to %s failed: %s\n",
+                 iface->GetNameStr(), peer.GetHostString(), GetErrorString());
+    }
+}  // end SmfApp::CopyLinkLocalToPeers()
+#endif // LINUX
 
 // This is the notification handler called when pcap packets are received
 void SmfApp::OnPktCapture(ProtoChannel&              theChannel,

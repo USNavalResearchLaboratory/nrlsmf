@@ -41,6 +41,7 @@ still one of the operator's own four routers, just doing double duty.
 | `mutest_mgre_nhrp.py` | Multipoint GRE, NHRP-resolved | FRR `nhrpd` programs kernel `ip neigh` (hub/NHS on `r3`, never `u0`); nrlsmf `map …,dynamic` learns those dests. Spokes are layered; the hub is not (overlay-mcast replicator). |
 | `mutest_mgre_mcast.py` | Multipoint GRE, multicast underlay remote | Nothing — underlay multicast fan-out delivers to every peer from one transmission |
 | `mutest_mgre_elastic_ack.py` | Multipoint GRE, static NBMA, `elastic` with two relays | Each elastic acknowledgement must be encapsulated to the flow's relay (the outer GRE source of the data), never the flow source. Checked on the wire at u0 and in `show groups details`, normally, with no previous hop at all (the capture reporting the inner source, `NRLSMF_TEST_CAPTURE_INNER_SRC=1`), and with GRE protected by IPsec (ESP transport mode) |
+| `mutest_mgre_linklocal_replicate.py` | Multipoint GRE, static NBMA, OSPF (broadcast network) on `gre1` | Kernel `ip neigh` for overlay unicast. OSPF hellos to 224.0.0.5 get the group as outer destination, which no remote-any device decapsulates, so no adjacency forms without nrlsmf or with nrlsmf alone (`linkLocalReplicate` is off by default). With `linkLocalReplicate on`, nrlsmf copies the router's own link-local multicast to each mapped peer as unicast-outer GRE; all four routers then reach Full or 2-Way and learn OSPF routes over `gre1`. ospfd runs with `no proactive-arp`: on Linux 5.16 and later its neighbor probe clears the static NBMA entries |
 | `mutest_gre_external.py` | "External" (metadata) GRE | Per-destination lwtunnel routes for overlay unicast; nrlsmf overlay-multicast inject uses explicit `map <gre>,<local>,<peer>` (`dynamic` does not apply — no `ip neigh`). Skipped on Linux < 5.0. |
 
 Each file's docstring explains its mode in detail, including how it
@@ -60,7 +61,7 @@ and flushes/`down`s `gre0` first.
 
 ## Run
 
-From `tests/mutests` (requires root, FRR with `nhrpd` enabled, `nrlsmf` on PATH):
+From `tests/mutests` (requires root, FRR with `nhrpd` and `ospfd` enabled, `nrlsmf` on PATH):
 
 ```bash
 sudo mutest mgre_four_peers
@@ -72,4 +73,5 @@ sudo mutest mgre_four_peers/mutest_mgre_nhrp.py
 sudo mutest mgre_four_peers/mutest_mgre_mcast.py
 sudo mutest mgre_four_peers/mutest_gre_external.py
 sudo mutest mgre_four_peers/mutest_mgre_elastic_ack.py
+sudo mutest mgre_four_peers/mutest_mgre_linklocal_replicate.py
 ```

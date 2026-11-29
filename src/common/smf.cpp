@@ -70,7 +70,8 @@ Smf::Interface::Extension::~Extension()
 
 Smf::Interface::Interface(unsigned int ifIndex, const char *ifName)
  : if_index(ifIndex), if_name(ifName), resequence(false), is_tunnel(false),
-   is_layered(false), is_igmp_proxy(false), is_reliable(false), use_etx(false),
+   is_layered(false), is_igmp_proxy(false), link_local_replicate(false),
+   is_reliable(false), use_etx(false),
 
    ump_sequence(0), ip_encapsulate(false), dup_detector(NULL),
    unicast_group_count(0),

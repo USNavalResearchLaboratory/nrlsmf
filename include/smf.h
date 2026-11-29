@@ -660,6 +660,13 @@ class Smf
                 bool IsIgmpProxy() const
                     {return is_igmp_proxy;}
 
+                // Set to "true" to copy link-local multicast (224.0.0.0/24)
+                // this router sends on a GRE interface to each mapped peer.
+                void SetLinkLocalReplicate(bool state)
+                    {link_local_replicate = state;}
+                bool GetLinkLocalReplicate() const
+                    {return link_local_replicate;}
+
                 // These enable/disable reliable forwarding for the interface
                 void SetReliable(bool state)
                 {
@@ -890,6 +897,7 @@ class Smf
                 bool                                  is_tunnel;     // _not_ GRE tunnel, but indicates nrlsmf IPIP encapsulation
                 bool                                  is_layered;
                 bool                                  is_igmp_proxy;
+                bool                                  link_local_replicate;
                 bool                                  is_reliable;
                 bool                                  use_etx;
                 UINT16                                ump_sequence;
