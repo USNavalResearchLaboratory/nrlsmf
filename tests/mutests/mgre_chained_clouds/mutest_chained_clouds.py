@@ -65,6 +65,9 @@ import sys
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
+from all_host_mcast import check_all_host_mcast
+from all_host_mcast import host_endpoints
+from chained_hosts import HOST_LANS
 from chained_hosts import RECV_HOSTS
 from chained_hosts import cleanup_iperf
 from chained_hosts import start_host_mcast_client
@@ -184,6 +187,12 @@ section("Overlay multicast: ha -> ha2 / hb2 / hc2 / hf")
 start_overlay_mcast_servers(step, RECV_HOSTS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECV_HOSTS)
+
+section("Every host sends and receives the same group")
+
+check_all_host_mcast(
+    step, wait_step, host_endpoints(HOST_LANS), OVERLAY_MCAST, "chained clouds",
+)
 
 section("Cleanup")
 

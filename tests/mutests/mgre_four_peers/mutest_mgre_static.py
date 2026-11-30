@@ -82,6 +82,9 @@ import time
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
+from all_host_mcast import check_all_host_mcast
+from all_host_mcast import host_endpoints
+from four_peer_hosts import HOST_LANS
 from four_peer_hosts import RECV_HOSTS
 from four_peer_hosts import ROUTER_HOST_IFACE
 from four_peer_hosts import SOURCE_HOST
@@ -358,6 +361,12 @@ start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
 
+section("[Static] Every host sends and receives the same group (explicit map)")
+
+check_all_host_mcast(
+    step, wait_step, host_endpoints(HOST_LANS), OVERLAY_MCAST, "explicit map",
+)
+
 section("[Static] Overlay multicast: h0 -> SMF -> h1/h2/h3 (r0 map dynamic)")
 
 cleanup_iperf(step, RECEIVERS)
@@ -458,6 +467,14 @@ wait_learned_remotes(
 start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
+
+section("[Static] Every host sends and receives the same group (map dynamic)")
+
+check_all_host_mcast(
+    step, wait_step, host_endpoints(HOST_LANS), OVERLAY_MCAST, "map dynamic",
+)
+start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
+start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 
 KEEP_RECV = ("h1",)
 IDLE_RECV = ("h2", "h3")

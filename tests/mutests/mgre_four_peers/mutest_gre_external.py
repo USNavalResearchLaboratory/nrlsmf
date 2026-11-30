@@ -96,6 +96,9 @@ import time
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
+from all_host_mcast import check_all_host_mcast
+from all_host_mcast import host_endpoints
+from four_peer_hosts import HOST_LANS
 from four_peer_hosts import RECV_HOSTS
 from four_peer_hosts import cleanup_iperf
 from four_peer_hosts import setup_host_lan
@@ -427,6 +430,12 @@ RECEIVERS = RECV_HOSTS
 start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
+
+section("[External] Every host sends and receives the same group")
+
+check_all_host_mcast(
+    step, wait_step, host_endpoints(HOST_LANS), OVERLAY_MCAST, "external GRE",
+)
 
 section("Cleanup")
 

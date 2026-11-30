@@ -53,6 +53,9 @@ import sys
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
+from all_host_mcast import check_all_host_mcast
+from all_host_mcast import host_endpoints
+from four_peer_hosts import HOST_LANS
 from four_peer_hosts import cleanup_iperf
 from four_peer_hosts import setup_host_lan
 from four_peer_hosts import start_host_mcast_client
@@ -245,6 +248,14 @@ RECEIVERS = ("h1",)
 start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
+
+# The two tunnels do not meet, so each host hears only its pair:
+# itself and the other host, 8 pps.
+section("[P2P] Each pair sends and receives the same group")
+
+ends = host_endpoints(HOST_LANS)
+check_all_host_mcast(step, wait_step, ends[0:2], OVERLAY_MCAST, "r0-r1")
+check_all_host_mcast(step, wait_step, ends[2:4], OVERLAY_MCAST, "r2-r3")
 
 section("Cleanup")
 
