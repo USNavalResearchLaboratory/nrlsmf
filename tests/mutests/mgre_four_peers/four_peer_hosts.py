@@ -111,18 +111,27 @@ def wait_overlay_mcast_receivers(wait_step, receivers):
         )
 
 
-def count_overlay_mcast_pkts(step, node, mcast, iface=HOST_IFACE, window_s=2):
-    """Count packets to ``mcast`` on ``iface`` over ``window_s`` seconds."""
+def _count_tcpdump(step, node, iface, bpf, window_s):
     raw = step(
         node,
-        f"timeout {window_s} tcpdump -nn -l -i {iface} host {mcast} 2>/dev/null "
-        f"| grep -c {mcast} || true",
+        f"timeout {window_s} tcpdump -nn -l -i {iface} {bpf} 2>/dev/null "
+        f"| grep -c ' IP ' || true",
     )
     n = 0
     for tok in str(raw).split():
         if tok.isdigit():
             n = int(tok)
     return n
+
+
+def count_overlay_mcast_pkts(step, node, mcast, iface=HOST_IFACE, window_s=2):
+    """Count packets to ``mcast`` on ``iface`` over ``window_s`` seconds."""
+    return _count_tcpdump(step, node, iface, f"host {mcast}", window_s)
+
+
+def count_gre_pkts(step, node, iface, bpf, window_s=2):
+    """Count GRE packets matching ``bpf`` on ``iface``."""
+    return _count_tcpdump(step, node, iface, f"ip proto 47 and {bpf}", window_s)
 
 
 def cleanup_iperf(step, receivers):

@@ -90,6 +90,7 @@ from four_peer_hosts import ROUTER_HOST_IFACE
 from four_peer_hosts import SOURCE_HOST
 from four_peer_hosts import SOURCE_HOST_ADDR
 from four_peer_hosts import cleanup_iperf
+from four_peer_hosts import count_gre_pkts
 from four_peer_hosts import count_overlay_mcast_pkts
 from four_peer_hosts import enable_host_igmp
 from four_peer_hosts import restart_overlay_mcast_servers
@@ -362,6 +363,82 @@ RECEIVERS = RECV_HOSTS
 start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
+
+section("[Static] Layered mGRE is not sent back out the arrival tunnel")
+
+# h0 is still sending. r1 received the flow on gre1. layered means r1
+# does not GRE it back toward r0, which is where u0's eth0 would see it.
+r0_ul = ROUTERS["r0"]["underlay"]
+r1_ul = ROUTERS["r1"]["underlay"]
+r2_ul = ROUTERS["r2"]["underlay"]
+back = count_gre_pkts(step, "u0", "eth0", f"dst host {r0_ul}")
+test_step(back == 0, f"layered mGRE sent no copy back to r0 (got {back})")
+
+section("[Static] Unlayered mGRE skips only the peer that sent the packet")
+
+step("r1", "pkill nrlsmf || true")
+wait_step(
+    "r1",
+    "pgrep -af nrlsmf || true",
+    match="",
+    desc="r1 nrlsmf stopped",
+    timeout=15,
+)
+r1_maps = " ".join(
+    f"map {GRE_DEV},{r1_ul},{ocfg['underlay']}"
+    for other, ocfg in ROUTERS.items()
+    if other != "r1"
+)
+step(
+    "r1",
+    "nrlsmf debug 4 "
+    "instance smf-r1 "
+    f"add overlay,cf,eth1,{GRE_DEV} "
+    f"{r1_maps} "
+    "&> nrlsmf-mgre-nlayer.log &",
+)
+wait_step(
+    "r1",
+    'pgrep -af "nrlsmf.*instance smf-r1"',
+    match="smf-r1",
+    desc="r1 nrlsmf running without layered",
+    timeout=20,
+)
+step("r1", "sleep 1")
+back = count_gre_pkts(
+    step, "u0", "eth0", f"src host {r1_ul} and dst host {r0_ul}",
+)
+onward = count_gre_pkts(
+    step, "u0", "eth2", f"src host {r1_ul} and dst host {r2_ul}",
+)
+test_step(back == 0, f"unlayered mGRE did not return the packet to r0 (got {back})")
+test_step(onward > 0, f"unlayered mGRE forwarded the packet to r2 (got {onward})")
+
+# Put the layered process back so the rest of this file is unchanged.
+step("r1", "pkill nrlsmf || true")
+wait_step(
+    "r1",
+    "pgrep -af nrlsmf || true",
+    match="",
+    desc="r1 nrlsmf stopped before restore",
+    timeout=15,
+)
+step(
+    "r1",
+    "nrlsmf debug 4 "
+    "instance smf-r1 "
+    f"add overlay,cf,eth1,{GRE_DEV} "
+    f"layered {GRE_DEV} "
+    f"{r1_maps} "
+    "&> nrlsmf-mgre.log &",
+)
+wait_step(
+    "r1",
+    'pgrep -af "nrlsmf.*instance smf-r1"',
+    match="smf-r1",
+    desc="r1 nrlsmf restored with layered",
+    timeout=20,
+)
 
 section("[Static] Every host sends and receives the same group (explicit map)")
 
