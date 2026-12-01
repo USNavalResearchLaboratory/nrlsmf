@@ -5519,6 +5519,22 @@ void SmfApp::ClearLearnedTunnelNeighbors(Smf::Interface& iface)
     iface.ClearLearnedOverlays();
 }  // end SmfApp::ClearLearnedTunnelNeighbors()
 
+// True when a learned overlay still maps to "underlay". A peer can have
+// several overlay addresses (IPv4 and IPv6 link-local, say) on one
+// underlay address, and stays a tunnel peer until the last one goes.
+static bool LearnedUnderlayInUse(ProtoAddressList& learned, const ProtoAddress& underlay)
+{
+    ProtoAddress overlay;
+    ProtoAddressList::Iterator it(learned);
+    while (it.GetNextAddress(overlay))
+    {
+        const ProtoAddress* other = static_cast<const ProtoAddress*>(learned.GetUserData(overlay));
+        if ((NULL != other) && other->HostIsEqual(underlay))
+            return true;
+    }
+    return false;
+}  // end LearnedUnderlayInUse()
+
 void SmfApp::UpdateLearnedTunnelPeer(Smf::Interface&     iface,
                                      const ProtoAddress& overlay,
                                      const ProtoAddress& underlay,
@@ -5544,9 +5560,10 @@ void SmfApp::UpdateLearnedTunnelPeer(Smf::Interface&     iface,
     {
         if (NULL != oldUnderlay)
         {
-            smf.ClearTunnelSource(local, *oldUnderlay, false, true);
-            delete const_cast<ProtoAddress*>(oldUnderlay);
             learned.Remove(overlay);
+            if (!LearnedUnderlayInUse(learned, *oldUnderlay))
+                smf.ClearTunnelSource(local, *oldUnderlay, false, true);
+            delete const_cast<ProtoAddress*>(oldUnderlay);
         }
         return;
     }
@@ -5556,9 +5573,10 @@ void SmfApp::UpdateLearnedTunnelPeer(Smf::Interface&     iface,
 
     if (NULL != oldUnderlay)
     {
-        smf.ClearTunnelSource(local, *oldUnderlay, false, true);
-        delete const_cast<ProtoAddress*>(oldUnderlay);
         learned.Remove(overlay);
+        if (!LearnedUnderlayInUse(learned, *oldUnderlay))
+            smf.ClearTunnelSource(local, *oldUnderlay, false, true);
+        delete const_cast<ProtoAddress*>(oldUnderlay);
     }
 
     ProtoAddress* stored = new ProtoAddress(underlay);
