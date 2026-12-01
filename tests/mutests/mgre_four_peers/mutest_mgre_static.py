@@ -88,6 +88,7 @@ from four_peer_hosts import HOST_LANS
 from four_peer_hosts import RECV_HOSTS
 from four_peer_hosts import ROUTER_HOST_IFACE
 from four_peer_hosts import SOURCE_HOST
+from four_peer_hosts import SOURCE_HOST_ADDR
 from four_peer_hosts import cleanup_iperf
 from four_peer_hosts import count_overlay_mcast_pkts
 from four_peer_hosts import enable_host_igmp
@@ -105,6 +106,7 @@ from smf_cli import cli_cmd
 from smf_cli import show_json
 from smf_cli import wait_em_flow
 from smf_cli import wait_em_managed
+from smf_cli import wait_oif_status
 
 # Underlay LAN addressing (matches */etc.frr/frr.conf)
 ROUTERS = {
@@ -504,11 +506,35 @@ for name in ROUTERS:
         ifaces=(ROUTER_HOST_IFACE, GRE_DEV),
     )
 
+section("[Static] Sender only: outbound stays Limit")
+
+# Drop receiver joins. h0's client keeps sending, so the flow stays
+# in the table and every outbound iface is L.
+for name in list(RECEIVERS) + [SOURCE_HOST]:
+    step(name, "pkill -f '[i]perf -u -T 4 -i 1 -s' || true")
+wait_oif_status(
+    "r0", "smf-r0", OVERLAY_MCAST, GRE_DEV, "LIMIT",
+    src=SOURCE_HOST_ADDR, timeout=40,
+)
+
+section("[Static] Receivers move outbound to Forward")
+
+start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
+start_overlay_mcast_servers(step, (SOURCE_HOST,), OVERLAY_MCAST)
+wait_oif_status(
+    "r0", "smf-r0", OVERLAY_MCAST, GRE_DEV, "FORWARD",
+    src=SOURCE_HOST_ADDR, timeout=40,
+)
+wait_oif_status(
+    "r1", "smf-r1", OVERLAY_MCAST, ROUTER_HOST_IFACE, "FORWARD",
+    src=SOURCE_HOST_ADDR, timeout=40,
+)
+
 section("[Static] EM ack/forwarding state")
 
 # r1 has a local IGMP member (h1): it must ACK upstream so r0 FORWARDs
-# on gre1. Default FwdStatus is usually LIMIT; oif is the per-iface
-# token-bucket status after EM_ACK (show groups details).
+# on gre1. The flow default is usually LIMIT; oif FwdStatus is the
+# per-iface token-bucket status after EM_ACK (show groups details).
 wait_em_flow("r1", "smf-r1", OVERLAY_MCAST, ack="yes", status="ACTIVE", timeout=20)
 wait_em_flow("r0", "smf-r0", OVERLAY_MCAST, ack="yes", timeout=20)
 wait_em_managed("r1", "smf-r1", ROUTER_HOST_IFACE, OVERLAY_MCAST, timeout=20)

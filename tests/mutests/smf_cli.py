@@ -186,7 +186,7 @@ def _em_flow(groups, mcast_addr):
 
 
 def check_em_flow(node, instance, mcast_addr, ack=None, status=None, fwd_status=None):
-    """Assert show groups fields for an EM flow (Ack / Status / FwdStatus)."""
+    """Assert show groups fields for an EM flow (Ack / Status / DefaultFwdStatus)."""
     groups = show_json(node, "show groups", instance)
     flow = _em_flow(groups, mcast_addr)
     test_step(
@@ -211,10 +211,10 @@ def check_em_flow(node, instance, mcast_addr, ack=None, status=None, fwd_status=
             target=node,
         )
     if fwd_status is not None:
-        have = flow.get("FwdStatus")
+        have = flow.get("DefaultFwdStatus")
         test_step(
             have == fwd_status,
-            f"{node} {mcast_addr} FwdStatus is {have!r} (want {fwd_status!r})",
+            f"{node} {mcast_addr} DefaultFwdStatus is {have!r} (want {fwd_status!r})",
             target=node,
         )
     return flow
@@ -255,6 +255,49 @@ def wait_em_managed(node, instance, iface, group, timeout=20):
     test_step(
         False,
         f"{node} show igmp groups {iface} missing {group}",
+        target=node,
+    )
+    return last
+
+
+def _oif_status(flow, iface):
+    for bucket in flow.get("Outbound") or []:
+        if isinstance(bucket, dict) and bucket.get("Interface") == iface:
+            return bucket.get("FwdStatus")
+    return None
+
+
+def wait_oif_status(node, instance, mcast_addr, iface, status, src=None, timeout=40):
+    """Poll ``show groups details`` until an outbound iface is ``status``.
+
+    ``saddr`` / ``iif`` say where the flow arrived. ``oif`` says where it
+    is forwarded, and each outbound iface has its own L or F.
+    """
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = parse_json_blob(cli_cmd(node, "show groups details json", instance))
+        except (json.JSONDecodeError, ValueError):
+            last = None
+        flows = []
+        for row in last or []:
+            if not isinstance(row, dict) or row.get("MCastAddr") != mcast_addr:
+                continue
+            if src is not None and row.get("SrcAddr") != src:
+                continue
+            flows.append(row)
+        if flows and all(_oif_status(flow, iface) == status for flow in flows):
+            test_step(
+                True,
+                f"{node} {mcast_addr} oif {iface} is {status}",
+                target=node,
+            )
+            return flows
+        time.sleep(1)
+    test_step(
+        False,
+        f"{node} {mcast_addr} oif {iface} did not become {status}",
         target=node,
     )
     return last

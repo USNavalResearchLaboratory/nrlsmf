@@ -2143,16 +2143,16 @@ void MulticastFIB::DumpFlowList(bool brief, std::ostringstream& ss, bool details
     else
     {
         ss << "Flags: A = Active, K = Ack\n"
-           << "Fwd: B = Block, H = Hybrid, L = Limit, F = Forward, D = Deny\n";
+           << "Default: B = Block, H = Hybrid, L = Limit, F = Forward, D = Deny\n";
         if (details)
         {
-            ss << "group            saddr            upstream         iif          flags fwd recv   pps  oif\n"
-               << "---------------- ---------------- ---------------- ------------ ----- --- ------ ---- ----\n";
+            ss << "group            saddr            upstream         iif          flags default recv   pps  oif\n"
+               << "---------------- ---------------- ---------------- ------------ ----- ------- ------ ---- ----\n";
         }
         else
         {
-            ss << "group            saddr            iif          flags fwd recv   pps\n"
-               << "---------------- ---------------- ------------ ----- --- ------ ----\n";
+            ss << "group            saddr            iif          flags default recv   pps\n"
+               << "---------------- ---------------- ------------ ----- ------- ------ ----\n";
         }
     }
 
@@ -2190,8 +2190,8 @@ void MulticastFIB::DumpFlowList(bool brief, std::ostringstream& ss, bool details
             ss << std::setw(16) << uaddr << " ";
         ss << std::setw(12) << iif << " ";
         ss << std::setw(5) << flags << " ";
-        ss << FwdStatusLetter(entry->GetDefaultForwardingStatus());
-        ss << "   " << std::setw(6) << entry->GetRecvPkts() << " ";
+        ss << std::setw(7) << FwdStatusLetter(entry->GetDefaultForwardingStatus()) << " ";
+        ss << std::setw(6) << entry->GetRecvPkts() << " ";
         ss << std::fixed << std::setprecision(1) << std::setw(4)
            << entry->GetRecvPps(currentTick);
         if (details)
@@ -2233,7 +2233,7 @@ void MulticastFIB::DumpFlowListJson(bool brief, std::ostringstream& ss, bool det
             src.GetHostString(srcHostString,255);
             ss << "\"SrcAddr\" : \"" << srcHostString << "\",";
             ss << "\"Status\" : \"" << (entry->IsActive() ? "ACTIVE" : "IDLE") << "\",";
-            ss << "\"FwdStatus\" : \""  << MulticastFIB::GetForwardingStatusString(entry->GetDefaultForwardingStatus()) << "\",";
+            ss << "\"DefaultFwdStatus\" : \""  << MulticastFIB::GetForwardingStatusString(entry->GetDefaultForwardingStatus()) << "\",";
             ss << "\"Ack\" : \""  << (entry->GetAckingStatus() ? "yes" : "no") << "\",";
             ss << "\"RecvPkts\" : " << entry->GetRecvPkts() << ",";
             ss << "\"RecvPps\" : " << std::fixed << std::setprecision(1)
@@ -2587,7 +2587,7 @@ static void DumpGroupsNested(MulticastFIB& fib, Smf& smf,
             ss << "\"MCastAddr\" : \"" << group << "\",";
             ss << "\"SrcAddr\" : \"" << saddr << "\",";
             ss << "\"Status\" : \"" << (entry->IsActive() ? "ACTIVE" : "IDLE") << "\",";
-            ss << "\"FwdStatus\" : \""
+            ss << "\"DefaultFwdStatus\" : \""
                << MulticastFIB::GetForwardingStatusString(entry->GetDefaultForwardingStatus())
                << "\",";
             ss << "\"Ack\" : \"" << (entry->GetAckingStatus() ? "yes" : "no") << "\",";
