@@ -26,12 +26,24 @@ class SmfPacketTemplate : public ITEM_TYPE
             {return pkt_buffer;}
         unsigned int GetLength() const
             {return pkt_length;}
+
+        // Underlay address to omit when this frame is injected on mGRE.
+        // Invalid means send to every mapped peer.
+        void SetSkipGreRemote(const ProtoAddress& addr)
+            {skip_gre_remote = addr;}
+        void ClearSkipGreRemote()
+            {skip_gre_remote.Invalidate();}
+        bool HasSkipGreRemote() const
+            {return skip_gre_remote.IsValid();}
+        const ProtoAddress& GetSkipGreRemote() const
+            {return skip_gre_remote;}
     
     private:
         // We make the packet an extra few bytes so we can align
         // ProtoPktETH and ProtoPktIP into the same buffer here as needed
         UINT32       pkt_buffer[PKT_SIZE_MAX/sizeof(UINT32) + 1];
         unsigned int pkt_length;
+        ProtoAddress skip_gre_remote;
        
 };  // end class SmfPacketTemplate
 

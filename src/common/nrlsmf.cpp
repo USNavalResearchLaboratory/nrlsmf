@@ -717,8 +717,10 @@ class SmfApp : public ProtoApp
 
         static bool IsPriorityFrame(UINT32* frameBuffer, unsigned int frameLength);
 
-        bool ForwardFrame(unsigned int dstCount, unsigned int* dstIfIndices, char* frameBuffer, unsigned int frameLength);
-        bool SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int frameLength);
+        bool ForwardFrame(unsigned int dstCount, unsigned int* dstIfIndices, char* frameBuffer, unsigned int frameLength,
+                          unsigned int srcIfIndex = 0, const ProtoAddress* skipGreRemote = NULL);
+        bool SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int frameLength,
+                       const ProtoAddress* skipGreRemote = NULL);
         bool ForwardFrameToTap(unsigned int srcIfIndex, unsigned int dstCount, unsigned int* dstIfIndices, char* frameBuffer, unsigned int frameLength);
 
         void OnControlMsg(ProtoSocket&       thePipe,
@@ -863,8 +865,10 @@ class SmfApp : public ProtoApp
 #endif // LINUX
 
                 enum TxStatus {TX_OK, TX_BLOCK,TX_ERROR};
-                TxStatus SendFrame(char* frame, unsigned int frameLen);
-                bool SendGrePayload(ProtoCap& cap, char* frame, unsigned int frameLength, unsigned int& numBytes);
+                TxStatus SendFrame(char* frame, unsigned int frameLen,
+                                   const ProtoAddress* skipGreRemote = NULL);
+                bool SendGrePayload(ProtoCap& cap, char* frame, unsigned int frameLength, unsigned int& numBytes,
+                                    const ProtoAddress* skipGreRemote = NULL);
                 bool SendGreToRemote(ProtoCap& cap, char* frame, unsigned int frameLength,
                                      const ProtoAddress& dest, unsigned int& numBytes);
 
@@ -1258,11 +1262,13 @@ SmfApp::CidElement* SmfApp::InterfaceMechanism::GetNextTxElement(bool autoReset)
     return elem;
 }  // end  SmfApp::InterfaceMechanism::GetNetTxElement()
 
-bool SmfApp::InterfaceMechanism::SendGrePayload(ProtoCap& cap, char* frame, unsigned int frameLength, unsigned int& numBytes)
+bool SmfApp::InterfaceMechanism::SendGrePayload(ProtoCap& cap, char* frame, unsigned int frameLength, unsigned int& numBytes,
+                                                 const ProtoAddress* skipGreRemote)
 {
     // GRE inject is inner IP only. A wildcard-remote mGRE interface has no
     // single kernel dest; overlay multicast is sent once per mapped remote
-    // (unicast peers and/or an underlay multicast group).
+    // (unicast peers and/or an underlay multicast group). skipGreRemote is
+    // the peer this packet arrived from: that copy is not sent back.
     numBytes = frameLength - 14;
     char* payload = frame + 14;
     const bool overlayMcast = (0 != (0x01 & ((UINT8)frame[0])));
@@ -1270,15 +1276,32 @@ bool SmfApp::InterfaceMechanism::SendGrePayload(ProtoCap& cap, char* frame, unsi
     if (overlayMcast)
         smf.GetTunnelUnicastRemotes(smf_iface.GetIndex(), dests);
     if (dests.IsEmpty())
+    {
+        const ProtoAddress& remote = cap.GetTunnelRemoteAddr();
+        if ((NULL != skipGreRemote) && skipGreRemote->IsValid() &&
+            remote.IsValid() && remote.IsUnicast() && remote.HostIsEqual(*skipGreRemote))
+        {
+            return true;
+        }
         return cap.Send(payload, numBytes);
+    }
 
     ProtoAddress saved = cap.GetTunnelRemoteAddr();
     bool success = false;
+    bool skippedIngress = false;
+    bool attempted = false;
     unsigned int sentBytes = 0;
     ProtoAddressList::Iterator it(dests);
     ProtoAddress peer;
     while (it.GetNextAddress(peer))
     {
+        if ((NULL != skipGreRemote) && skipGreRemote->IsValid() &&
+            peer.IsUnicast() && peer.HostIsEqual(*skipGreRemote))
+        {
+            skippedIngress = true;
+            continue;
+        }
+        attempted = true;
         unsigned int n = frameLength - 14;
         cap.SetTunnelRemoteAddr(peer);
         bool ok = cap.Send(payload, n);
@@ -1296,6 +1319,12 @@ bool SmfApp::InterfaceMechanism::SendGrePayload(ProtoCap& cap, char* frame, unsi
         }
     }
     cap.SetTunnelRemoteAddr(saved);
+    if (!success && skippedIngress && !attempted)
+    {
+        // The only mapped peer was the one this packet arrived from.
+        numBytes = frameLength - 14;
+        return true;
+    }
     numBytes = success ? sentBytes : 0;
     return success;
 }  // end SmfApp::InterfaceMechanism::SendGrePayload()
@@ -1317,7 +1346,8 @@ bool SmfApp::InterfaceMechanism::SendGreToRemote(ProtoCap& cap, char* frame, uns
     return ok;
 }  // end SmfApp::InterfaceMechanism::SendGreToRemote()
 
-SmfApp::InterfaceMechanism::TxStatus SmfApp::InterfaceMechanism::SendFrame(char* frame, unsigned int frameLength)
+SmfApp::InterfaceMechanism::TxStatus SmfApp::InterfaceMechanism::SendFrame(char* frame, unsigned int frameLength,
+                                                                         const ProtoAddress* skipGreRemote)
 {
     bool success = false;
     unsigned int numBytes = frameLength;
@@ -1332,7 +1362,7 @@ SmfApp::InterfaceMechanism::TxStatus SmfApp::InterfaceMechanism::SendFrame(char*
         }
         else if (ProtoNet::IFACE_GRE == elem->GetProtoCap().GetInterfaceType())
         {
-            success = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes);
+            success = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes, skipGreRemote);
         }
         else if ((NULL != proto_vif) && !is_shadowing)
         {
@@ -1362,7 +1392,7 @@ SmfApp::InterfaceMechanism::TxStatus SmfApp::InterfaceMechanism::SendFrame(char*
                 bool mirrorSuccess;
                 if (ProtoNet::IFACE_GRE == elem->GetProtoCap().GetInterfaceType())
                 {
-                    mirrorSuccess = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes);
+                    mirrorSuccess = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes, skipGreRemote);
                 }
                 else if (is_shadowing)
                 {
@@ -1394,7 +1424,7 @@ SmfApp::InterfaceMechanism::TxStatus SmfApp::InterfaceMechanism::SendFrame(char*
                 numBytes = frameLength;
                 if (ProtoNet::IFACE_GRE == elem->GetProtoCap().GetInterfaceType())
                 {
-                    success = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes);
+                    success = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes, skipGreRemote);
                 }
                 else if (is_shadowing)
                 {
@@ -1466,7 +1496,8 @@ bool SmfApp::InterfaceMechanism::OnTxTimeout(ProtoTimer& theTimer)
     if (NULL != frame)
     {
         // if so, send and resched timeout
-        InterfaceMechanism::TxStatus txStatus = SendFrame((char*)frame->AccessBuffer(), frame->GetLength());
+        const ProtoAddress* skip = frame->HasSkipGreRemote() ? &frame->GetSkipGreRemote() : NULL;
+        InterfaceMechanism::TxStatus txStatus = SendFrame((char*)frame->AccessBuffer(), frame->GetLength(), skip);
         if (InterfaceMechanism::TX_OK == txStatus)
         {
             frame = smf_iface.DequeuePacket();
@@ -1481,6 +1512,7 @@ bool SmfApp::InterfaceMechanism::OnTxTimeout(ProtoTimer& theTimer)
                     if (0 != numBytes)
                     {
                         frame->SetLength(numBytes);
+                        frame->ClearSkipGreRemote();
                         bool priority = IsPriorityFrame(frame->AccessBuffer(), numBytes);
                         smf_iface.EnqueuePacket(*frame, priority, &pkt_pool);
                         if (smf_iface.QueueIsFull() && proto_vif->InputNotification())
@@ -9134,7 +9166,8 @@ void SmfApp::OnPktCapture(ProtoChannel&              theChannel,
             ASSERT(NULL != frame);
             // Note SendFrame() will re-enqueue frame and
             // restart output notification if blocked
-            SendFrame(*iface, (char*)frame->GetBuffer(), frame->GetLength());
+            const ProtoAddress* skip = frame->HasSkipGreRemote() ? &frame->GetSkipGreRemote() : NULL;
+            SendFrame(*iface, (char*)frame->GetBuffer(), frame->GetLength(), skip);
             if (mech->OutputNotification() || txTimer.IsActive() || (0.0 == mech->GetTxRateLimit())) break;
         }
         if ((NULL != vif) && !vif->InputNotification())
@@ -9155,7 +9188,8 @@ void SmfApp::OnPktCapture(ProtoChannel&              theChannel,
 }  // end SmfApp::OnPktCapture()
 
 // Forward IP packet encapsulated in ETH frame using "ProtoCap" (i.e. pcap or similar) device
-bool SmfApp::ForwardFrame(unsigned int dstCount, unsigned int* dstIfIndices, char* frameBuffer, unsigned int frameLength)
+bool SmfApp::ForwardFrame(unsigned int dstCount, unsigned int* dstIfIndices, char* frameBuffer, unsigned int frameLength,
+                          unsigned int srcIfIndex, const ProtoAddress* skipGreRemote)
 {
     bool result = false;
     for (unsigned int i = 0; i < dstCount; i++)
@@ -9165,7 +9199,10 @@ bool SmfApp::ForwardFrame(unsigned int dstCount, unsigned int* dstIfIndices, cha
         int dstIfIndex = dstIfIndices[i];
         Smf::Interface* dstIface = smf.GetInterface(dstIfIndex);
         ASSERT(NULL != dstIface);
-        result |= SendFrame(*dstIface, frameBuffer, frameLength);
+        const ProtoAddress* skip = NULL;
+        if ((NULL != skipGreRemote) && ((unsigned int)dstIfIndex == srcIfIndex))
+            skip = skipGreRemote;
+        result |= SendFrame(*dstIface, frameBuffer, frameLength, skip);
     }  // end for (...)
     return result;
 }  // end SmfApp::ForwardFrame()
@@ -9254,7 +9291,8 @@ bool SmfApp::SendFrameTo(unsigned int ifaceIndex, char* frameBuffer, unsigned in
 }  // end SmfApp::SendFrameTo()
 
 // Forward IP packet encapsulated in ETH frame using "ProtoCap" (i.e. pcap or similar) device
-bool SmfApp::SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int frameLength)
+bool SmfApp::SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int frameLength,
+                       const ProtoAddress* skipGreRemote)
 {
     InterfaceMechanism* mech = static_cast<InterfaceMechanism*>(iface.GetExtension());
     // Iterate over tx-enabled CidElements
@@ -9272,6 +9310,10 @@ bool SmfApp::SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int fr
             {
                 memcpy(pkt->AccessBuffer(), frameBuffer, frameLength);
                 pkt->SetLength(frameLength);
+                if ((NULL != skipGreRemote) && skipGreRemote->IsValid())
+                    pkt->SetSkipGreRemote(*skipGreRemote);
+                else
+                    pkt->ClearSkipGreRemote();
                 bool priority = IsPriorityFrame(pkt->AccessBuffer(), pkt->GetLength());
                 if (iface.EnqueuePacket(*pkt, priority, &pkt_pool))
                 {
@@ -9289,7 +9331,7 @@ bool SmfApp::SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int fr
     }
     else
     {
-        InterfaceMechanism::TxStatus txStatus = mech->SendFrame(frameBuffer, frameLength);
+        InterfaceMechanism::TxStatus txStatus = mech->SendFrame(frameBuffer, frameLength, skipGreRemote);
         if (InterfaceMechanism::TX_OK == txStatus)
         {
             double txRateLimit = mech->GetTxRateLimit();
@@ -9333,6 +9375,10 @@ bool SmfApp::SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int fr
                 {
                     memcpy(pkt->AccessBuffer(), frameBuffer, frameLength);
                     pkt->SetLength(frameLength);
+                    if ((NULL != skipGreRemote) && skipGreRemote->IsValid())
+                        pkt->SetSkipGreRemote(*skipGreRemote);
+                    else
+                        pkt->ClearSkipGreRemote();
                     bool priority = IsPriorityFrame(pkt->AccessBuffer(), pkt->GetLength());
                     if (iface.EnqueuePacket(*pkt, priority, &pkt_pool))
                     {
@@ -9726,7 +9772,14 @@ bool SmfApp::HandleInboundPacket(UINT32* alignedBuffer, unsigned int numBytes, P
             if (reliable)
                 smf.CachePacket(*dstIface, sequence, (char*)ethPkt.GetBuffer(), ethPkt.GetLength());
         }
-        if (!SendFrame(*dstIface, (char*)ethPkt.GetBuffer(), ethPkt.GetLength()))
+        // mGRE without layered still forwards on the arrival device, but
+        // not back to the peer that sent this packet.
+        const ProtoAddress* skipGreRemote = NULL;
+        if (srcCapIsGRE && (dstIface->GetIndex() == srcIfIndex) &&
+            prevHopAddr.IsValid() && prevHopAddr.IsUnicast() &&
+            (ProtoAddress::ETH != prevHopAddr.GetType()))
+            skipGreRemote = &prevHopAddr;
+        if (!SendFrame(*dstIface, (char*)ethPkt.GetBuffer(), ethPkt.GetLength(), skipGreRemote))
         {
             char ifaceName[32], dstIfaceName[32];
             ifaceName[31] = dstIfaceName[31] = '\0';
@@ -9765,7 +9818,12 @@ bool SmfApp::HandleInboundPacket(UINT32* alignedBuffer, unsigned int numBytes, P
 #endif // _PROTO_DETOUR
         else
         {
-            if (!ForwardFrame(dstCount, dstIfIndices, (char*)ethPkt.GetBuffer(), ethPkt.GetLength()))
+            const ProtoAddress* skipGreRemote = NULL;
+            if (srcCapIsGRE && prevHopAddr.IsValid() && prevHopAddr.IsUnicast() &&
+                (ProtoAddress::ETH != prevHopAddr.GetType()))
+                skipGreRemote = &prevHopAddr;
+            if (!ForwardFrame(dstCount, dstIfIndices, (char*)ethPkt.GetBuffer(), ethPkt.GetLength(),
+                              srcIfIndex, skipGreRemote))
             {
                 PLOG(PL_ERROR, "SmfApp::HandleInboundPacket() error: unable to forward packet via ProtoCap device\n");
             }

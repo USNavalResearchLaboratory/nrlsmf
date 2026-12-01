@@ -2616,10 +2616,15 @@ int Smf::ProcessPacket(ProtoPktIP&         ipPkt,          // input/output - the
         }  // end if (elastic)
 #endif  // ELASTIC_MCAST
 
-        if (ifaceForward && srcIface.IsLayered())
+        // Do not send a received packet back out the tunnel it arrived on
+        // when that would loop. Point-to-point has only one peer. A layered
+        // interface, including mGRE, already distributes the packet.
+        // Unlayered mGRE still forwards, and the GRE send omits the sender.
+        if (ifaceForward && !outbound &&
+            (dstIface.GetIndex() == srcIface.GetIndex()) &&
+            (srcIface.IsLayered() || srcIface.IsP2PGre()))
         {
-            if (!outbound && (dstIface.GetIndex() == srcIface.GetIndex()))
-                ifaceForward = false;  // don't relay on same iface if layered
+            ifaceForward = false;
         }
         // If we forward on this interface...
         if (ifaceForward)

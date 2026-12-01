@@ -644,10 +644,11 @@ class Smf
                     {return is_tunnel;}
 
                 // Set to "true" for interfaces that provide their
-                // own underlying layer of multicast flooding/distribution
-                // "Layered" interfaces do the following:
-                // 1) They do _not_ self-associate (i.e. no retransmit of received packets on same interface)
-                // 2) The outbound DPD table is checked before forwarding (i.e. seen packets are not retransmitted)
+                // own underlying layer of multicast flooding/distribution.
+                // A received packet is not retransmitted on a layered
+                // interface, including mGRE. A point-to-point tunnel is
+                // never retransmitted on. Multipoint GRE that is not
+                // layered is forwarded to the other peers, not the sender.
                 void SetLayered(bool state)
                     {is_layered = state;}
                 bool IsLayered() const
