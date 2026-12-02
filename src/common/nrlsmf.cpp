@@ -2971,7 +2971,8 @@ bool SmfApp::OnCommand(const char* cmd, const char* val)
         }
         else {
             ifaceListPtr = strchr(vrfIdPtr, ',');
-            *ifaceListPtr++ = '\0';
+            if (NULL != ifaceListPtr)
+                *ifaceListPtr++ = '\0';
         }
 
         if (NULL == ifaceListPtr) {
