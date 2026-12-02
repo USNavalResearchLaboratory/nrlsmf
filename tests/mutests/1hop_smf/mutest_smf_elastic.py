@@ -133,6 +133,31 @@ section("nrlsmf --cli show groups json (active EM flow)")
 
 check_show_groups("r0", mcast_addr=MCAST_GROUP)
 
+section("Multicast data to the elastic port is forwarded, not taken as control")
+
+# Elastic control is UDP to port 5555 sent to 224.0.0.55 or to this
+# host. A data flow that happens to use that port is still forwarded.
+EM_PORT_GROUP = "239.0.0.2"
+for name in ("h0", "h1"):
+    step(name, f"ip route replace {EM_PORT_GROUP}/32 dev eth0")
+step(
+    "h1",
+    f"iperf -u -T 4 -i 1 -s -e -p 5555 -B {EM_PORT_GROUP}%eth0 "
+    "> iperf-server-5555.log 2>&1 &",
+)
+step(
+    "h0",
+    f"iperf -u -T 16 -t 1000 -i 1 -b 8pps -l 1024 -e -p 5555 "
+    f"-B 10.0.0.2 -c {EM_PORT_GROUP} &> iperf-client-5555.log &",
+)
+wait_step(
+    "h1",
+    'grep "1.00 KBytes" iperf-server-5555.log',
+    match="1.00 KBytes",
+    desc=f"h1 receiving {EM_PORT_GROUP} on UDP port 5555",
+    timeout=30,
+)
+
 section("Cleanup")
 
 cleanup_iperf(step)
