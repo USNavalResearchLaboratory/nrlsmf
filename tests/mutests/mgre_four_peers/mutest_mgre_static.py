@@ -543,6 +543,34 @@ wait_learned_remotes(
     f"r0 learns r1 again when {r1['overlay']} maps to {r1['underlay']}",
 )
 
+# A peer stays learned while any of its overlay addresses still maps to
+# its underlay address.
+R1_EXTRA_OVERLAY = "172.16.0.202"
+step(
+    "r0",
+    f"ip neigh replace {R1_EXTRA_OVERLAY} lladdr {r1['underlay']} "
+    f"nud permanent dev {GRE_DEV}",
+)
+wait_learned_remotes(
+    "r0", "smf-r0", R0_PEERS,
+    f"r0 still has r1 once {R1_EXTRA_OVERLAY} also maps to {r1['underlay']}",
+)
+step("r0", f"ip neigh del {R1_EXTRA_OVERLAY} dev {GRE_DEV}")
+wait_step(
+    "r0",
+    f"ip neigh show {R1_EXTRA_OVERLAY} dev {GRE_DEV}",
+    match="^$",
+    desc=f"r0 kernel has no neighbor entry for {R1_EXTRA_OVERLAY}",
+    timeout=10,
+)
+# The removal is a netlink event; give nrlsmf time to handle it before
+# checking that r1 is still there.
+time.sleep(2)
+wait_learned_remotes(
+    "r0", "smf-r0", R0_PEERS,
+    f"r0 keeps r1 after {R1_EXTRA_OVERLAY} goes while {r1['overlay']} still maps to it",
+)
+
 start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
