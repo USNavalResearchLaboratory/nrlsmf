@@ -1299,9 +1299,12 @@ int Smf::ProcessPacket(ProtoPktIP&         ipPkt,          // input/output - the
             PLOG(PL_DETAIL, "Smf::ProcessPacket(): IPv4 Packet detected: Length = %d.\n" , (UINT16)ipv4Pkt.GetLength());
             PLOG(PL_DETAIL, "Smf::ProcessPacket(): IPv4 Packet detected: FragmentOffset = %d.\n" , (UINT16)ipv4Pkt.GetFragmentOffset());
 #ifdef ELASTIC_MCAST
-            // EM control may be unicast on mGRE (inner dest is the peer overlay).
+            // EM control goes to the elastic group, or on mGRE to this
+            // host (inner dest is the peer overlay). Other UDP to the
+            // elastic port is data.
             bool elasticCtl = false;
-            if (ProtoPktIP::UDP == ipv4Pkt.GetProtocol())
+            if ((ProtoPktIP::UDP == ipv4Pkt.GetProtocol()) &&
+                (dstIp.HostIsEqual(ElasticAck::ELASTIC_ADDR) || IsOwnAddress(dstIp)))
             {
                 ProtoPktUDP peekUdp;
                 if (peekUdp.InitFromPacket(ipv4Pkt) &&
@@ -1333,10 +1336,10 @@ int Smf::ProcessPacket(ProtoPktIP&         ipPkt,          // input/output - the
                 // message to enable assymmetric/non-reciprocal link topology support
 
                 // Is this an ElasticMulticast ACK? (if so, notify controller)
-                if (ProtoPktIP::UDP == ipv4Pkt.GetProtocol())
+                if (elasticCtl)
                 {
                     ProtoPktUDP udpPkt;
-                    if (udpPkt.InitFromPacket(ipv4Pkt) && (udpPkt.GetDstPort() == ElasticAck::ELASTIC_PORT))
+                    if (udpPkt.InitFromPacket(ipv4Pkt))
                     {
                         ElasticMsg elasticMsg;
                         if (elasticMsg.InitFromBuffer(udpPkt.AccessPayload(), udpPkt.GetPayloadLength()))
