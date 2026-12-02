@@ -99,19 +99,15 @@ namespace FRR
                 return std::make_pair("", -1);
             }
 
-            if (sz > 0)
+            // The end of reply signal can be split across reads, so
+            // look for it at the end of everything received so far.
+            ret.first.append(buf, sz);
+            const std::string::size_type n = ret.first.size();
+            if (n >= 4 && ret.first[n-4] == 0 && ret.first[n-3] == 0 && ret.first[n-2] == 0)
             {
-                // Check for the end of the response signal
-                if (sz >= 4 && buf[sz-4] == 0 && buf[sz-3] == 0 && buf[sz-2] == 0)
-                {
-                    ret.first.append(buf, sz-4); // Don't copy the null bytes or return code
-                    ret.second = buf[sz-1];
-                    break;
-                }
-                else
-                {
-                    ret.first.append(buf, sz);
-                }
+                ret.second = ret.first[n-1];
+                ret.first.resize(n-4); // Drop the null bytes and return code
+                break;
             }
         }
         return ret;
