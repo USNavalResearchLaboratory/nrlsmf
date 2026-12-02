@@ -1016,6 +1016,10 @@ class SmfApp : public ProtoApp
 #ifdef ELASTIC_MCAST
         ElasticMulticastController  mcast_controller;
         SmfIgmp                     igmp_controller;
+        // Groups PIM reports on each interface. Kept so a join for an
+        // interface SMF does not have yet, or one SMF dropped and added
+        // back, can be applied when the interface is there.
+        SmfIgmp::MembershipMap      igmp_groups;
         ProtoTimer                  igmp_query_timer;
 #endif // ELASTIC_MCAST
         ProtoSocket                 underlay_group_socket;  // used for joining mGRE underlay groups
@@ -8470,13 +8474,39 @@ void SmfApp::OnIgmpMembershipUpdate(ProtoChannel&               theChannel,
 {
     // igmp_controller has updates
     igmp_controller.ProcessUpdates();
+    // Each group change is sent once, so record it before the interfaces
+    // change under it.
+    SmfIgmp::MembershipChangeArray groupChanges;
+    if (igmp_controller.HasMembershipUpdates())
+        groupChanges = igmp_controller.GetMembershipUpdates();
+    for (const auto& u : groupChanges)
+    {
+        ProtoAddress group;
+        bool added;
+        std::uint32_t index;
+        std::tie(group, added, index) = u;
+        if (added)
+        {
+            igmp_groups[index].insert(group);
+        }
+        else
+        {
+            auto it = igmp_groups.find(index);
+            if (it != igmp_groups.end())
+            {
+                it->second.erase(group);
+                if (it->second.empty())
+                    igmp_groups.erase(it);
+            }
+        }
+    }
+    std::set<unsigned int> createdIfaces;
     // Reconcile the full IGMP-up set every poll. An interface SMF dropped
     // (failed add, link flap, operator remove) is queued again here.
     SmfIgmp::InterfacesMap currentIfaces;
     if (igmp_controller.TakeInterfaceSnapshot(currentIfaces))
     {
         std::map<std::string, std::vector<std::string>> commands; // The commands to run to update configuration
-        std::vector<unsigned int> createdIfaces;
         SmfIgmp::InterfacesMap previous = igmp_controller.ActiveInterfaces();
         igmp_controller.SetActiveInterfaces(currentIfaces);
 
@@ -8488,7 +8518,7 @@ void SmfApp::OnIgmpMembershipUpdate(ProtoChannel&               theChannel,
                     existing->SetManaged(true);
                     continue;
                 }
-                createdIfaces.push_back(u.first);
+                createdIfaces.insert(u.first);
                 // Set up it up as if configured on the command line with
                 //    nrlsmf add,network,cf,eth0 add,eth0_push,push,eth0,<iface> add,<iface>_rpush,rpush,<iface>,eth0
                 // where the network group was configured and we automatically added the push/rpush commands.
@@ -8574,35 +8604,53 @@ void SmfApp::OnIgmpMembershipUpdate(ProtoChannel&               theChannel,
         }
     }
 
-    // Process the memberships now that the interfaces/groups are ok
-    if (igmp_controller.HasMembershipUpdates())
+    // A new interface, or one SMF dropped and added back, gets every
+    // group PIM has on it. Its join may have come in an earlier poll.
+    for (unsigned int index : createdIfaces)
     {
-        // Get the membership updates from the igmp_controller and update the mcast_controller
-        // Returns an array of tuples, each defining a group, add/remove flag, and the interface index
-        for (const auto& u : igmp_controller.GetMembershipUpdates())
+        Smf::Interface* iface = smf.GetInterface(index);
+        auto it = igmp_groups.find(index);
+        if (NULL == iface || it == igmp_groups.end())
+            continue;
+        for (const auto& group : it->second)
         {
-            ProtoAddress group;
-            bool added;
-            std::uint32_t index;
-            std::tie(group, added, index) = u;
-            auto iface = smf.GetInterface(index);
+            ProtoFlow::Description flowDescription(group, PROTO_ADDR_NONE, 0x03, ProtoPktIP::RESERVED, index);
+            mcast_controller.AddManagedMembership(flowDescription);
+            iface->AddManagedMembership(group);
+        }
+    }
+
+    // Process the memberships now that the interfaces/groups are ok
+    for (const auto& u : groupChanges)
+    {
+        ProtoAddress group;
+        bool added;
+        std::uint32_t index;
+        std::tie(group, added, index) = u;
+        ProtoFlow::Description flowDescription(group, PROTO_ADDR_NONE, 0x03, ProtoPktIP::RESERVED, index);
+        auto iface = smf.GetInterface(index);
+        if (added)
+        {
+            // Already applied above for an interface added this poll
+            if (createdIfaces.count(index))
+                continue;
             if (!iface)
             {
-                PLOG(PL_ERROR, "SmfApp::OnIgmpMembershipUpdate() Unable to update managed membership on interface, failed to find interface for index %u\n", index);
+                // Kept in igmp_groups until SMF has the interface
+                PLOG(PL_DEBUG, "SmfApp::OnIgmpMembershipUpdate() no interface for index %u yet, deferring join\n", index);
                 continue;
             }
-
-            ProtoFlow::Description flowDescription(group, PROTO_ADDR_NONE, 0x03, ProtoPktIP::RESERVED, iface->GetIndex());
-            if (added)
-            {
-                mcast_controller.AddManagedMembership(flowDescription);
-                iface->AddManagedMembership(group);
-            }
-            else
-            {
-                mcast_controller.RemoveManagedMembership(flowDescription);
+            mcast_controller.AddManagedMembership(flowDescription);
+            iface->AddManagedMembership(group);
+        }
+        else
+        {
+            // The interface may already be gone (IGMP was turned off on
+            // it this poll). Clear the membership regardless so the flow
+            // is not left managed.
+            mcast_controller.RemoveManagedMembership(flowDescription);
+            if (iface)
                 iface->RemoveManagedMembership(group);
-            }
         }
     }
 }
