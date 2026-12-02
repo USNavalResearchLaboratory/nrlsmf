@@ -60,6 +60,9 @@ import sys
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
+from all_host_mcast import check_all_host_mcast
+from all_host_mcast import host_endpoints
+from four_peer_hosts import HOST_LANS
 from four_peer_hosts import RECV_HOSTS
 from four_peer_hosts import cleanup_iperf
 from four_peer_hosts import setup_host_lan
@@ -298,6 +301,12 @@ step("r0", "echo '=== r0 eth0 ==='; cat tcpdump-r0-eth0.log || true")
 step("r0", "echo '=== r0 mgre0 ==='; cat tcpdump-r0-mgre0.log || true")
 step("r1", "echo '=== r1 eth0 ==='; cat tcpdump-r1-eth0.log || true")
 step("r1", "echo '=== r1 mgre0 ==='; cat tcpdump-r1-mgre0.log || true")
+
+section("[Mcast] Every host sends and receives the same group")
+
+check_all_host_mcast(
+    step, wait_step, host_endpoints(HOST_LANS), OVERLAY_MCAST, "multicast underlay",
+)
 
 section("Cleanup")
 

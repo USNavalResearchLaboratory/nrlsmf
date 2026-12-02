@@ -49,6 +49,11 @@ SmfPacket* SmfPacket::Pool::GetPacket()
         if (NULL == pkt)
             PLOG(PL_ERROR, "SmfPacket::Pool::GetPacket() new SmfPacket error: %s\n", GetErrorString());
     }
+    else
+    {
+        // A recycled packet starts with no peer to skip.
+        pkt->ClearSkipGreRemote();
+    }
     return pkt;
 }  // end SmfPacket::Pool::GetPacket()
 

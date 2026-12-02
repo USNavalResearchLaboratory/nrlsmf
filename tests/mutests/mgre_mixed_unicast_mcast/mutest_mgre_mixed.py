@@ -49,9 +49,13 @@ import time
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
+from all_host_mcast import check_all_host_mcast
+from all_host_mcast import host_endpoints
+from mixed_hosts import HOST_LANS
 from mixed_hosts import RECV_HOSTS
 from mixed_hosts import ROUTER_HOST_IFACE
 from mixed_hosts import SOURCE_HOST
+from mixed_hosts import SOURCE_HOST_ADDR
 from mixed_hosts import cleanup_iperf
 from mixed_hosts import count_overlay_mcast_pkts
 from mixed_hosts import enable_host_igmp
@@ -68,6 +72,7 @@ from smf_cli import check_show_tunnel
 from smf_cli import cli_cmd
 from smf_cli import wait_em_flow
 from smf_cli import wait_em_managed
+from smf_cli import wait_oif_status
 
 ROUTERS = {
     "r0": {"underlay": "10.0.0.2", "overlay": "172.16.0.1"},
@@ -347,6 +352,14 @@ test_step(
 
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
 
+section("[Mixed] Every host sends and receives the same group")
+
+check_all_host_mcast(
+    step, wait_step, host_endpoints(HOST_LANS), OVERLAY_MCAST, "mixed underlay",
+)
+start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
+start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
+
 KEEP_RECV_MCAST = ("h1",)
 IDLE_RECV_MCAST = ("h2", "h3", "h4")
 KEEP_RECV_UCAST = ("h3",)
@@ -377,11 +390,35 @@ for name in ROUTERS:
         ifaces=(ROUTER_HOST_IFACE, GRE_DEV),
     )
 
+section("[Mixed] Sender only: outbound stays Limit")
+
+# Drop receiver joins. h0's client keeps sending, so the flow stays
+# in the table and every outbound iface is L.
+for name in list(RECEIVERS) + [SOURCE_HOST]:
+    step(name, "pkill -f '[i]perf -u -T 4 -i 1 -s' || true")
+wait_oif_status(
+    "r0", "smf-r0-mixed", OVERLAY_MCAST, GRE_DEV, "LIMIT",
+    src=SOURCE_HOST_ADDR, timeout=40,
+)
+
+section("[Mixed] Receivers move outbound to Forward")
+
+start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
+start_overlay_mcast_servers(step, (SOURCE_HOST,), OVERLAY_MCAST)
+wait_oif_status(
+    "r0", "smf-r0-mixed", OVERLAY_MCAST, GRE_DEV, "FORWARD",
+    src=SOURCE_HOST_ADDR, timeout=40,
+)
+wait_oif_status(
+    "r1", "smf-r1-mixed", OVERLAY_MCAST, ROUTER_HOST_IFACE, "FORWARD",
+    src=SOURCE_HOST_ADDR, timeout=40,
+)
+
 section("[Mixed] EM ack/forwarding state")
 
 # r1 has a local IGMP member (h1): it must ACK upstream so r0 FORWARDs
-# on gre1. Default FwdStatus is usually LIMIT; oif is the per-iface
-# token-bucket status after EM_ACK (show groups details).
+# on gre1. The flow default is usually LIMIT; oif FwdStatus is the
+# per-iface token-bucket status after EM_ACK (show groups details).
 wait_em_flow("r1", "smf-r1-mixed", OVERLAY_MCAST, ack="yes", status="ACTIVE", timeout=20)
 wait_em_flow("r0", "smf-r0-mixed", OVERLAY_MCAST, ack="yes", timeout=20)
 wait_em_managed("r1", "smf-r1-mixed", ROUTER_HOST_IFACE, OVERLAY_MCAST, timeout=20)

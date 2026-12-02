@@ -84,11 +84,11 @@ def restart_overlay_mcast_servers(step, receivers, mcast):
     start_overlay_mcast_servers(step, receivers, mcast)
 
 
-def start_host_mcast_client(step, wait_step, mcast):
+def start_host_mcast_client(step, wait_step, mcast, ttl=IPERF_TTL):
     step(SOURCE_HOST, f"ip route replace {mcast}/32 dev {HOST_IFACE}")
     step(
         SOURCE_HOST,
-        f"iperf -u -T {IPERF_TTL} -t 1000 -i 1 -b 8pps -l 1024 -e "
+        f"iperf -u -T {ttl} -t 1000 -i 1 -b 8pps -l 1024 -e "
         f"-B {SOURCE_HOST_ADDR} -c {mcast} &> iperf-{SOURCE_HOST}-client.log &",
     )
     wait_step(
@@ -111,18 +111,27 @@ def wait_overlay_mcast_receivers(wait_step, receivers):
         )
 
 
-def count_overlay_mcast_pkts(step, node, mcast, iface=HOST_IFACE, window_s=2):
-    """Count packets to ``mcast`` on ``iface`` over ``window_s`` seconds."""
+def _count_tcpdump(step, node, iface, bpf, window_s):
     raw = step(
         node,
-        f"timeout {window_s} tcpdump -nn -l -i {iface} host {mcast} 2>/dev/null "
-        f"| grep -c {mcast} || true",
+        f"timeout {window_s} tcpdump -nn -l -i {iface} {bpf} 2>/dev/null "
+        f"| grep -c ' IP ' || true",
     )
     n = 0
     for tok in str(raw).split():
         if tok.isdigit():
             n = int(tok)
     return n
+
+
+def count_overlay_mcast_pkts(step, node, mcast, iface=HOST_IFACE, window_s=2):
+    """Count packets to ``mcast`` on ``iface`` over ``window_s`` seconds."""
+    return _count_tcpdump(step, node, iface, f"host {mcast}", window_s)
+
+
+def count_gre_pkts(step, node, iface, bpf, window_s=2):
+    """Count GRE packets matching ``bpf`` on ``iface``."""
+    return _count_tcpdump(step, node, iface, f"ip proto 47 and {bpf}", window_s)
 
 
 def cleanup_iperf(step, receivers):

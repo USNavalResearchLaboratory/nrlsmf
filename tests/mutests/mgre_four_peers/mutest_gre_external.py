@@ -68,6 +68,17 @@ What this example covers
       other router, so overlay-multicast inject has unicast remotes.
     - Iperf sourced on host h0, received at h1/h2/h3.
 
+GRE receive with nrlsmf running
+---------------------------------
+On an external device nrlsmf reads GRE with a raw socket to learn each
+packet's outer source. Its socket filter keeps only the packets nrlsmf
+needs that for, so the kernel still runs GRO on the rest. To see that,
+r0 sends UDP to a second overlay address that it routes to r1, and a tc
+ingress action on r1's gre1 rewrites that destination to r1's overlay
+address, fixing only the IP header checksum. The packet is delivered
+only if GRO verified its UDP checksum before tc changed the
+destination. This is checked before nrlsmf starts and while it runs.
+
 See mutest_gre_p2p.py (point-to-point), mutest_mgre_static.py (static
 NBMA mGRE), mutest_mgre_nhrp.py (NHRP-resolved mGRE), and
 mutest_mgre_mcast.py (multicast-underlay mGRE) for the other GRE
@@ -81,9 +92,13 @@ from munet.mutest.userapi import test_step
 from munet.mutest.userapi import wait_step
 
 import sys
+import time
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
+from all_host_mcast import check_all_host_mcast
+from all_host_mcast import host_endpoints
+from four_peer_hosts import HOST_LANS
 from four_peer_hosts import RECV_HOSTS
 from four_peer_hosts import cleanup_iperf
 from four_peer_hosts import setup_host_lan
@@ -107,11 +122,64 @@ ROUTERS = {
 # will steal inbound GRE (and the overlay subnet) if we try to reuse it.
 GRE_DEV = "gre1"
 GRE_KEY = "100"
+UDP_SCRIPT = script_dir() / "udp_count.py"
+# Not 5555: nrlsmf treats that port as elastic control.
+TEST_PORT = 6000
+GRO_PROBE_SENT = 10
+# A second overlay address that r0 routes to r1. r1 rewrites it to its
+# own overlay address after GRO.
+GRO_PROBE_DST = "172.16.0.102"
 MISSING_ENDPOINT_WARNING = "missing tunnel endpoint addressing"
 OVERLAY_MCAST = "239.0.0.1"
 
 if min_kernel_version((5, 0)):
     return "skip"
+
+
+def check_gre_rx_gro(label):
+    """r0 sends UDP to GRO_PROBE_DST; r1 rewrites it after GRO and must get it."""
+    r0 = ROUTERS["r0"]
+    r1 = ROUTERS["r1"]
+    step(
+        "r0",
+        f"ip route replace {GRO_PROBE_DST}/32 encap ip id {GRE_KEY} "
+        f"src {r0['underlay']} dst {r1['underlay']} ttl 64 dev {GRE_DEV}",
+    )
+    step("r1", f"tc qdisc del dev {GRE_DEV} ingress 2>/dev/null || true")
+    step("r1", f"tc qdisc add dev {GRE_DEV} ingress")
+    step(
+        "r1",
+        f"tc filter add dev {GRE_DEV} parent ffff: protocol ip prio 1 "
+        f"u32 match ip dst {GRO_PROBE_DST}/32 "
+        f"action pedit ex munge ip dst set {r1['overlay']} pipe action csum iph",
+    )
+    step("r1", "rm -f gro-probe.log")
+    step(
+        "r1",
+        f"python3 {UDP_SCRIPT} recv {TEST_PORT} 4 > gro-probe.log 2>&1 &",
+    )
+    time.sleep(1)
+    step(
+        "r0",
+        f"python3 {UDP_SCRIPT} send {GRO_PROBE_DST} {TEST_PORT} {GRO_PROBE_SENT}",
+    )
+    ok, counts = wait_step(
+        "r1",
+        "cat gro-probe.log",
+        match=r"received=(\d+)",
+        desc=f"r1 receiver finished ({label})",
+        timeout=10,
+    )
+    got = int(counts[0]) if ok else 0
+    csum_errors = step("r1", "nstat -az UdpInCsumErrors | tail -n1")
+    test_step(
+        got >= GRO_PROBE_SENT - 2,
+        f"r1 gets UDP rewritten from {GRO_PROBE_DST} to {r1['overlay']} after GRO "
+        f"{label} ({got} of {GRO_PROBE_SENT}; {' '.join(str(csum_errors).split())})",
+        target="r1",
+    )
+    step("r1", f"tc qdisc del dev {GRE_DEV} ingress")
+    step("r0", f"ip route del {GRO_PROBE_DST}/32 dev {GRE_DEV}")
 
 
 section("Disable offloads and wait for underlay addresses")
@@ -227,6 +295,10 @@ for src, scfg in ROUTERS.items():
             timeout=20,
         )
 
+section("GRE receive: GRO before nrlsmf")
+
+check_gre_rx_gro("before nrlsmf")
+
 section("Start nrlsmf WITHOUT map -- confirm the documented warning fires")
 
 for name in ROUTERS:
@@ -341,12 +413,29 @@ for name, cfg in ROUTERS.items():
         want_c=True,
     )
 
+section("GRE receive: GRO while nrlsmf runs")
+
+wait_step(
+    "r1",
+    'grep "reading outer GRE sources" nrlsmf-ext.log',
+    match=GRE_DEV,
+    desc=f"r1 nrlsmf reads outer GRE sources for {GRE_DEV}",
+    timeout=10,
+)
+check_gre_rx_gro("while nrlsmf runs")
+
 section("[External] Overlay multicast: h0 -> SMF -> h1/h2/h3")
 
 RECEIVERS = RECV_HOSTS
 start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
+
+section("[External] Every host sends and receives the same group")
+
+check_all_host_mcast(
+    step, wait_step, host_endpoints(HOST_LANS), OVERLAY_MCAST, "external GRE",
+)
 
 section("Cleanup")
 

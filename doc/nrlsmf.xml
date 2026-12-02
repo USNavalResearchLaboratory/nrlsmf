@@ -2128,6 +2128,20 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</programlisting>
               interest. Typically used with layered interfaces.</entry>
             </row>
             <row>
+              <entry><literal>linkLocalReplicate [&lt;iface&gt;,]{on|off}</literal></entry>
+              <entry>On multipoint GRE devices with no remote (remote
+              0.0.0.0, not external), copy link-local multicast
+              (224.0.0.0/24, except nrlsmf's own 224.0.0.55) that this
+              router sends to each mapped unicast peer, so that peers
+              receive it without any packet rewrite. Peers come from
+              <literal>map</literal>, including <literal>dynamic</literal>
+              maps. Without an interface the setting applies to every
+              such device that has no setting of its own; with one it
+              applies to that device only. The kernel device must
+              already exist, but it may be given before nrlsmf adds the
+              device. Linux only. (default = off)</entry>
+            </row>
+            <row>
               <entry><literal>encapsulate &lt;ifaceList&gt;</literal></entry>
               <entry>Use IPIP encapsulation for outbound unicast packets on
               listed SMF device interfaces.</entry>

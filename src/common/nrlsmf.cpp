@@ -55,7 +55,14 @@
 #include <unistd.h>
 #ifdef LINUX
 #include <linux/neighbour.h>
+#include <linux/filter.h>
+#include <linux/if_tunnel.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
+#include <netpacket/packet.h>
+#include <net/ethernet.h>
 #endif
+#include <map>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -64,8 +71,496 @@
 #include <sys/select.h>
 #include <sys/time.h>
 #endif
+#ifdef LINUX
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <errno.h>
+#include <fcntl.h>
+#endif
 
 #define FRR_PID_FILE_PATH "/var/run/frr/nrlsmf.pid"
+
+#ifdef LINUX
+// Outer GRE source for packets captured on an external (collect_md) GRE
+// device. A packet capture on such a device has no link-layer header, so
+// the kernel cannot report the outer source. A raw IPPROTO_GRE socket gets
+// a copy of every inbound GRE packet before the kernel decapsulates it, so
+// by the time the capture delivers the inner packet, the copy is already
+// queued on the raw socket. Lookup() drains the raw socket and matches the
+// inner packet by its IPv4 length and a hash of its first bytes. Checksum
+// fields are cleared before the hash: the capture and the raw copy can
+// differ there. Oldest match first, so identical copies relayed by two
+// neighbors pair up in arrival order.
+//
+// The raw socket also keeps copies of what the other GRE devices receive.
+// Lookup() passes over a copy whose outer addresses and key the kernel
+// matches to another device, each of those devices discards its own copy
+// (Discard()), and an entry nobody claims expires, so a copy from one
+// device is not taken for another's.
+//
+// A socket filter keeps only the packets nrlsmf needs a previous hop for:
+// inner IPv4 multicast outside 224.0.0.0/24, elastic multicast control
+// (224.0.0.55, or UDP to the elastic port), and inner unicast only while
+// unicast forwarding or adaptive routing is on. The kernel drops the
+// rest before decapsulating them, so GRO still runs for them; every
+// packet the socket keeps a copy of skips GRO.
+class GreOuterSourceCache
+{
+    public:
+        GreOuterSourceCache() : fd(-1), next(0), keep_unicast(false)
+            {memset(ring, 0, sizeof(ring));}
+        ~GreOuterSourceCache()
+            {Close();}
+        bool Open()
+        {
+            if (fd >= 0)
+                return true;
+            fd = socket(AF_INET, SOCK_RAW, IPPROTO_GRE);
+            if (fd < 0)
+            {
+                PLOG(PL_ERROR, "GreOuterSourceCache::Open() socket(IPPROTO_GRE) error: %s\n",
+                     GetErrorString());
+                return false;
+            }
+            int flags = fcntl(fd, F_GETFL, 0);
+            if ((flags < 0) || (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0))
+            {
+                PLOG(PL_ERROR, "GreOuterSourceCache::Open() fcntl(O_NONBLOCK) error: %s\n",
+                     GetErrorString());
+                Close();
+                return false;
+            }
+            if (!AttachFilter())
+            {
+                Close();
+                return false;
+            }
+            int rcvbuf = 1024 * 1024;
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+            return true;
+        }
+        void Close()
+        {
+            if (fd >= 0)
+            {
+                close(fd);
+                fd = -1;
+            }
+        }
+        bool IsOpen() const
+            {return fd >= 0;}
+        // Read the raw socket's queued copies into the ring.
+        void Drain()
+        {
+            UINT8 buf[RAW_MAX];
+            for (;;)
+            {
+                ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+                if (n < 0)
+                {
+                    if (EINTR == errno)
+                        continue;
+                    if ((EAGAIN != errno) && (EWOULDBLOCK != errno))
+                        PLOG(PL_WARN, "GreOuterSourceCache::Drain() recv() error: %s\n",
+                             GetErrorString());
+                    return;
+                }
+                // Outer IPv4 header, then the GRE header.
+                if ((n < 20) || (4 != (buf[0] >> 4)) || (47 != buf[9]))
+                    continue;
+                unsigned int ihl = 4 * (buf[0] & 0x0f);
+                if ((unsigned int)n < ihl + 4)
+                    continue;
+                const UINT8* gre = buf + ihl;
+                if (0 != (gre[1] & 0x07))  // GRE version 0 only
+                    continue;
+                if ((0x08 != gre[2]) || (0x00 != gre[3]))  // inner IPv4 only
+                    continue;
+                unsigned int greLen = 4;
+                if (0 != (gre[0] & 0x80)) greLen += 4;  // checksum
+                if (0 != (gre[0] & 0x20)) greLen += 4;  // key
+                if (0 != (gre[0] & 0x10)) greLen += 4;  // sequence
+                if ((unsigned int)n <= ihl + greLen)
+                    continue;
+                const UINT8* inner = gre + greLen;
+                unsigned int innerLen = (unsigned int)n - ihl - greLen;
+                unsigned int matchLen = MatchLen(inner, innerLen);
+                Entry& e = ring[next];
+                e.valid = true;
+                e.len = matchLen;
+                e.hash = Hash(inner, matchLen);
+                e.time = NowMsec();
+                memcpy(&e.src, buf + 12, 4);
+                memcpy(&e.dst, buf + 16, 4);
+                e.has_key = (0 != (gre[0] & 0x20));
+                e.key = 0;
+                if (e.has_key)  // the key follows the optional checksum
+                    memcpy(&e.key, gre + ((0 != (gre[0] & 0x80)) ? 8 : 4), 4);
+                next = (next + 1) % RING_SIZE;
+            }
+        }
+        // Keep inner unicast too (unicast forwarding or adaptive routing).
+        void SetKeepUnicast(bool keep)
+        {
+            if (keep == keep_unicast)
+                return;
+            keep_unicast = keep;
+            if ((fd >= 0) && !AttachFilter())
+            {
+                // The old filter stays attached, so keep the rule that matches it.
+                keep_unicast = !keep;
+                PLOG(PL_WARN, "GreOuterSourceCache::SetKeepUnicast() warning: filter not updated\n");
+            }
+        }
+        // The capture's inner IPv4 packet is one the filter keeps (the same
+        // rule as AttachFilter()), so the raw socket may hold its outer
+        // source.
+        bool Keeps(const UINT8* inner, unsigned int innerLen) const
+        {
+            if ((fd < 0) || (NULL == inner) || (innerLen < 20) || (4 != (inner[0] >> 4)))
+                return false;
+            UINT32 dst = ((UINT32)inner[16] << 24) | ((UINT32)inner[17] << 16) |
+                         ((UINT32)inner[18] << 8) | inner[19];
+            if (0xe0000000 == (dst & 0xf0000000))
+                return (0xe0000000 != (dst & 0xffffff00)) || (ELASTIC_GROUP == dst);
+            if (keep_unicast)
+                return true;
+            if ((17 != inner[9]) || (0 != ((((unsigned int)inner[6] << 8) | inner[7]) & 0x1fff)))
+                return false;
+            unsigned int ihl = 4u * (inner[0] & 0x0f);
+            if (innerLen < ihl + 4)
+                return false;
+            return ELASTIC_UDP_PORT == (((unsigned int)inner[ihl + 2] << 8) | inner[ihl + 3]);
+        }
+        // True when another GRE device receives the packets with this
+        // outer source, destination and key (network byte order).
+        typedef bool (OwnerCheck)(UINT32 outerSrc, UINT32 outerDst, bool hasKey, UINT32 key,
+                                  void* userData);
+        // Find the outer source of the inner IPv4 packet "inner". Copies
+        // that "ownedElsewhere" claims are left for their own device.
+        bool Lookup(const UINT8* inner, unsigned int innerLen, ProtoAddress& outerSrc,
+                    OwnerCheck* ownedElsewhere = NULL, void* userData = NULL)
+        {
+            if (fd < 0)
+                return false;
+            Drain();
+            unsigned int matchLen = MatchLen(inner, innerLen);
+            UINT32 hash = Hash(inner, matchLen);
+            unsigned long long now = NowMsec();
+            // Oldest first: start just after the newest entry.
+            for (unsigned int i = 0; i < RING_SIZE; i++)
+            {
+                Entry& e = ring[(next + i) % RING_SIZE];
+                if (!e.valid)
+                    continue;
+                if ((now - e.time) > MAX_AGE_MSEC)
+                {
+                    e.valid = false;
+                    continue;
+                }
+                if ((e.len != matchLen) || (e.hash != hash))
+                    continue;
+                if ((NULL != ownedElsewhere) &&
+                    ownedElsewhere(e.src, e.dst, e.has_key, e.key, userData))
+                    continue;
+                e.valid = false;
+                outerSrc.SetRawHostAddress(ProtoAddress::IPv4, (const char*)&e.src, 4);
+                return true;
+            }
+            return false;
+        }
+        // Drop the copy of "inner" that arrived from "outerSrc": another
+        // GRE device captured it and already knows its outer source.
+        // The caller drains the raw socket first.
+        void Discard(const UINT8* inner, unsigned int innerLen, const ProtoAddress& outerSrc)
+        {
+            if ((fd < 0) || (ProtoAddress::IPv4 != outerSrc.GetType()))
+                return;
+            unsigned int matchLen = MatchLen(inner, innerLen);
+            UINT32 hash = Hash(inner, matchLen);
+            for (unsigned int i = 0; i < RING_SIZE; i++)
+            {
+                Entry& e = ring[(next + i) % RING_SIZE];
+                if (e.valid && (e.len == matchLen) && (e.hash == hash) &&
+                    (0 == memcmp(&e.src, outerSrc.GetRawHostAddress(), 4)))
+                {
+                    e.valid = false;
+                    return;
+                }
+            }
+        }
+
+    private:
+        enum {RING_SIZE = 1024, HASH_BYTES = 64, RAW_MAX = 9216};
+        // The capture of a packet follows its raw copy at once, so a copy
+        // this old was never claimed.
+        enum {MAX_AGE_MSEC = 2000};
+        // Elastic multicast control (ElasticMsg::ELASTIC_ADDR and
+        // ELASTIC_PORT), kept in every build so the rule stays one rule.
+        enum {ELASTIC_GROUP = 0xe0000037, ELASTIC_UDP_PORT = 5555};
+        // Instruction numbers in the comments; ACCEPT is 51, REJECT 52.
+        // Offsets are into the outer IPv4 header (raw socket).
+        bool AttachFilter()
+        {
+            struct sock_filter code[] =
+            {
+                BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0),                  //  0 X = outer IHL
+                BPF_STMT(BPF_LD | BPF_B | BPF_IND, 1),                   //  1 GRE version
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x07),               //  2
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 48),           //  3 else REJECT
+                BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2),                   //  4 GRE protocol
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x0800, 0, 46),      //  5 IPv4, else REJECT
+                BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                   //  6 GRE flags
+                BPF_STMT(BPF_ST, 0),                                     //  7 M[0] = flags
+                BPF_STMT(BPF_MISC | BPF_TXA, 0),                         //  8
+                BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 4),                  //  9
+                BPF_STMT(BPF_ST, 1),                                     // 10 M[1] = inner offset
+                BPF_STMT(BPF_LD | BPF_MEM, 0),                           // 11
+                BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x80, 0, 3),        // 12 checksum present
+                BPF_STMT(BPF_LD | BPF_MEM, 1),                           // 13
+                BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 4),                  // 14
+                BPF_STMT(BPF_ST, 1),                                     // 15
+                BPF_STMT(BPF_LD | BPF_MEM, 0),                           // 16
+                BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x20, 0, 3),        // 17 key present
+                BPF_STMT(BPF_LD | BPF_MEM, 1),                           // 18
+                BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 4),                  // 19
+                BPF_STMT(BPF_ST, 1),                                     // 20
+                BPF_STMT(BPF_LD | BPF_MEM, 0),                           // 21
+                BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x10, 0, 3),        // 22 sequence present
+                BPF_STMT(BPF_LD | BPF_MEM, 1),                           // 23
+                BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 4),                  // 24
+                BPF_STMT(BPF_ST, 1),                                     // 25
+                BPF_STMT(BPF_LDX | BPF_MEM, 1),                          // 26 X = inner offset
+                BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                   // 27 inner version
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0),               // 28
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x40, 0, 22),        // 29 else REJECT
+                BPF_STMT(BPF_LD | BPF_W | BPF_IND, 16),                  // 30 inner destination
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0000000),         // 31
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xe0000000, 0, 5),   // 32 multicast, else 38
+                BPF_STMT(BPF_LD | BPF_W | BPF_IND, 16),                  // 33
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xffffff00),         // 34
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xe0000000, 0, 15),  // 35 not link-local: ACCEPT
+                BPF_STMT(BPF_LD | BPF_W | BPF_IND, 16),                  // 36
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ELASTIC_GROUP, 13, 14), // 37 ACCEPT or REJECT
+                BPF_STMT(BPF_LD | BPF_IMM, keep_unicast ? 1u : 0u),      // 38 unicast
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 11),           // 39 kept: ACCEPT
+                BPF_STMT(BPF_LD | BPF_B | BPF_IND, 9),                   // 40 inner protocol
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17, 0, 10),          // 41 UDP, else REJECT
+                BPF_STMT(BPF_LD | BPF_H | BPF_IND, 6),                   // 42 fragment offset
+                BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x1fff, 8, 0),      // 43 later fragment: REJECT
+                BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                   // 44 inner IHL
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0f),               // 45
+                BPF_STMT(BPF_ALU | BPF_LSH | BPF_K, 2),                  // 46
+                BPF_STMT(BPF_ALU | BPF_ADD | BPF_X, 0),                  // 47
+                BPF_STMT(BPF_MISC | BPF_TAX, 0),                         // 48 X = UDP offset
+                BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2),                   // 49 UDP destination port
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ELASTIC_UDP_PORT, 0, 1),  // 50
+                BPF_STMT(BPF_RET | BPF_K, 0xffff),                       // 51 ACCEPT
+                BPF_STMT(BPF_RET | BPF_K, 0),                            // 52 REJECT
+            };
+            struct sock_fprog prog = {(unsigned short)(sizeof(code) / sizeof(code[0])), code};
+            if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) < 0)
+            {
+                PLOG(PL_ERROR, "GreOuterSourceCache::AttachFilter() error: %s\n", GetErrorString());
+                return false;
+            }
+            return true;
+        }
+        struct Entry
+        {
+            bool               valid;
+            unsigned int       len;
+            UINT32             hash;
+            unsigned long long time;  // NowMsec() when read from the socket
+            // Outer header fields, in network byte order.
+            UINT32             src;
+            UINT32             dst;
+            bool               has_key;
+            UINT32             key;
+        };
+        static unsigned long long NowMsec()
+        {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return (unsigned long long)ts.tv_sec * 1000ULL + (unsigned long long)ts.tv_nsec / 1000000ULL;
+        }
+        // IPv4 total length when it fits. A capture can be longer than the
+        // packet the raw socket saved (padding after the IP payload).
+        static unsigned int MatchLen(const UINT8* data, unsigned int len)
+        {
+            if ((NULL == data) || (len < 20) || (4 != (data[0] >> 4)))
+                return len;
+            unsigned int tot = ((unsigned int)data[2] << 8) | data[3];
+            if ((tot >= 20) && (tot <= len))
+                return tot;
+            return len;
+        }
+        static UINT32 Hash(const UINT8* data, unsigned int len)
+        {
+            // FNV-1a over the inner IP header and the start of its payload.
+            // Header and transport checksums are zeroed so the two copies
+            // still match when only those fields differ.
+            UINT8 tmp[HASH_BYTES];
+            unsigned int n = (len < HASH_BYTES) ? len : HASH_BYTES;
+            memcpy(tmp, data, n);
+            if (n >= 12)
+            {
+                tmp[10] = 0;
+                tmp[11] = 0;
+            }
+            if ((n >= 20) && (4 == (tmp[0] >> 4)))
+            {
+                unsigned int ihl = 4u * (tmp[0] & 0x0f);
+                if ((17 == tmp[9]) && (ihl >= 20) && ((ihl + 8) <= n))
+                {
+                    tmp[ihl + 6] = 0;
+                    tmp[ihl + 7] = 0;
+                }
+                else if ((6 == tmp[9]) && (ihl >= 20) && ((ihl + 18) <= n))
+                {
+                    tmp[ihl + 16] = 0;
+                    tmp[ihl + 17] = 0;
+                }
+            }
+            UINT32 h = 2166136261u;
+            for (unsigned int i = 0; i < n; i++)
+            {
+                h ^= tmp[i];
+                h *= 16777619u;
+            }
+            return h;
+        }
+
+        int          fd;
+        unsigned int next;   // slot for the next entry (also the oldest)
+        bool         keep_unicast;
+        Entry        ring[RING_SIZE];
+};  // end class GreOuterSourceCache
+
+// For "linkLocalReplicate": a packet socket on one GRE device that reads the
+// link-local IPv4 multicast (224.0.0.0/24) this host sends there. The
+// device's packet capture binds to IPv4, and such a socket never sees
+// outgoing packets, so this one binds to every protocol and its filter
+// keeps only outgoing IPv4 to 224.0.0.0/24. It also sends the copies:
+// the kernel does not hand a packet socket what that socket sent, so a
+// copy is never read back and copied again.
+class LinkLocalTxTap : public ProtoChannel
+{
+    public:
+        LinkLocalTxTap(unsigned int ifIndex) : if_index(ifIndex) {}
+        ~LinkLocalTxTap()
+            {Close();}
+        unsigned int GetIfIndex() const
+            {return if_index;}
+        bool Open()
+        {
+            if (IsOpen())
+                return true;
+            // Protocol 0 receives nothing until bind() names the device and
+            // every protocol, so no other device's packets get in first.
+            descriptor = socket(PF_PACKET, SOCK_DGRAM, 0);
+            if (descriptor < 0)
+            {
+                PLOG(PL_ERROR, "LinkLocalTxTap::Open() socket() error: %s\n", GetErrorString());
+                descriptor = INVALID_HANDLE;
+                return false;
+            }
+            // Offsets are into the IPv4 header (SOCK_DGRAM).
+            struct sock_filter code[] =
+            {
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (__u32)(SKF_AD_OFF + SKF_AD_PKTTYPE)),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 0, 8),
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (__u32)(SKF_AD_OFF + SKF_AD_PROTOCOL)),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 0, 6),
+                BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 0),
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x40, 0, 3),
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),
+                BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xffffff00),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xe0000000, 1, 0),
+                BPF_STMT(BPF_RET | BPF_K, 0),
+                BPF_STMT(BPF_RET | BPF_K, 0xffff),
+            };
+            struct sock_fprog prog = {(unsigned short)(sizeof(code) / sizeof(code[0])), code};
+            struct sockaddr_ll addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sll_family = AF_PACKET;
+            addr.sll_protocol = htons(ETH_P_ALL);
+            addr.sll_ifindex = if_index;
+            int flags = fcntl(descriptor, F_GETFL, 0);
+            if ((setsockopt(descriptor, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) < 0) ||
+                (bind(descriptor, (struct sockaddr*)&addr, sizeof(addr)) < 0) ||
+                (flags < 0) || (fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) < 0))
+            {
+                PLOG(PL_ERROR, "LinkLocalTxTap::Open() setup error: %s\n", GetErrorString());
+                close(descriptor);
+                descriptor = INVALID_HANDLE;
+                return false;
+            }
+            return ProtoChannel::Open();
+        }
+        void Close()
+        {
+            ProtoChannel::Close();
+            if (INVALID_HANDLE != descriptor)
+            {
+                close(descriptor);
+                descriptor = INVALID_HANDLE;
+            }
+        }
+        // Next captured packet; false when there is none.
+        bool Recv(char* buffer, unsigned int& numBytes)
+        {
+            ssize_t n = recv(descriptor, buffer, numBytes, MSG_DONTWAIT);
+            if (n <= 0)
+            {
+                if ((n < 0) && (EAGAIN != errno) && (EWOULDBLOCK != errno) && (EINTR != errno))
+                    PLOG(PL_WARN, "LinkLocalTxTap::Recv() error: %s\n", GetErrorString());
+                return false;
+            }
+            numBytes = (unsigned int)n;
+            return true;
+        }
+        // Send an IPv4 packet on the device to one GRE peer (the outer
+        // destination the device's link-layer header gets).
+        bool SendTo(const char* ipData, unsigned int ipLen, const ProtoAddress& peer)
+        {
+            struct sockaddr_ll addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sll_family = AF_PACKET;
+            addr.sll_protocol = htons(ETH_P_IP);
+            addr.sll_ifindex = if_index;
+            addr.sll_halen = 4;
+            memcpy(addr.sll_addr, peer.GetRawHostAddress(), 4);
+            ssize_t n = sendto(descriptor, ipData, ipLen, 0, (struct sockaddr*)&addr, sizeof(addr));
+            return (n == (ssize_t)ipLen);
+        }
+
+    private:
+        unsigned int if_index;
+};  // end class LinkLocalTxTap
+#endif // LINUX
+
+// Test hooks, read once from the environment (both off by default):
+//  NRLSMF_TEST_CAPTURE_INNER_SRC=1  treat the packet capture's source on a
+//      GRE device as the inner IP source.
+//  NRLSMF_TEST_NO_GRE_OUTER_SOCKET=1  do not open the raw GRE socket used
+//      to read outer GRE sources.
+static bool TestEnvFlag(const char* name)
+{
+    const char* value = getenv(name);
+    return (NULL != value) && ('\0' != value[0]) && (0 != strcmp(value, "0"));
+}
+static bool TestCaptureInnerSrc()
+{
+    static const bool state = TestEnvFlag("NRLSMF_TEST_CAPTURE_INNER_SRC");
+    return state;
+}
+static bool TestNoGreOuterSocket()
+{
+    static const bool state = TestEnvFlag("NRLSMF_TEST_NO_GRE_OUTER_SOCKET");
+    return state;
+}
 class SmfApp : public ProtoApp
 #ifdef ELASTIC_MCAST
     , public ElasticMulticastForwarder::OutputMechanism
@@ -198,20 +693,34 @@ class SmfApp : public ProtoApp
 
         static const unsigned int BUFFER_MAX;
 
+#ifdef LINUX
+        static bool LinkLocalReplicateApply(const Smf::Interface& iface);
+        void UpdateLinkLocalReplicate(Smf::Interface& iface);
+        bool EnableLinkLocalReplicate(Smf::Interface& iface);
+        void DisableLinkLocalReplicate(Smf::Interface& iface);
+        void OnLinkLocalTx(ProtoChannel&              theChannel,
+                           ProtoChannel::Notification notifyType);
+        void CopyLinkLocalToPeers(LinkLocalTxTap& tap, char* ipData, unsigned int ipLen);
+#endif // LINUX
         void OnPktCapture(ProtoChannel&              theChannel,
 	                      ProtoChannel::Notification notifyType);
 
         void OnPktOutput(ProtoChannel&              theChannel,
 	                     ProtoChannel::Notification notifyType);
 
-        bool HandleInboundPacket(UINT32* alignedBuffer, unsigned int numBytes, ProtoCap& srcCap);
+        // outerSrc, when given, is the outer GRE source of a packet that
+        // arrived on a GRE device (the previous hop on that tunnel).
+        bool HandleInboundPacket(UINT32* alignedBuffer, unsigned int numBytes, ProtoCap& srcCap,
+                                 const ProtoAddress* outerSrc = NULL);
 
         void HandleIGMP(ProtoPktIGMP igmpMsg, Smf::Interface& iface, bool inbound);
 
         static bool IsPriorityFrame(UINT32* frameBuffer, unsigned int frameLength);
 
-        bool ForwardFrame(unsigned int dstCount, unsigned int* dstIfIndices, char* frameBuffer, unsigned int frameLength);
-        bool SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int frameLength);
+        bool ForwardFrame(unsigned int dstCount, unsigned int* dstIfIndices, char* frameBuffer, unsigned int frameLength,
+                          unsigned int srcIfIndex = 0, const ProtoAddress* skipGreRemote = NULL);
+        bool SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int frameLength,
+                       const ProtoAddress* skipGreRemote = NULL);
         bool ForwardFrameToTap(unsigned int srcIfIndex, unsigned int dstCount, unsigned int* dstIfIndices, char* frameBuffer, unsigned int frameLength);
 
         void OnControlMsg(ProtoSocket&       thePipe,
@@ -225,9 +734,21 @@ class SmfApp : public ProtoApp
 
         bool JoinUnderlayGroup(const ProtoAddress& groupAddr, const char* ifaceName);
         // mGRE PF_PACKET does not deliver 224.0.0.55 unless the tunnel joins it.
+        // Record that iface is a kernel GRE device (and whether it is
+        // external/collect_md, which needs gre_outer_cache for its
+        // previous hop).
+        void MarkKernelGre(Smf::Interface& iface);
+        bool CaptureSourceIsOuter(Smf::Interface& iface, const ProtoAddress& capSrc,
+                                  ProtoPktETH& ethPkt);
         bool JoinElasticAckGroup(Smf::Interface& iface, const char* ifaceName);
         bool LeaveUnderlayGroup(const ProtoAddress& groupAddr, const char* ifaceName);
         bool GreDeviceIsUnicastMgre(Smf::Interface& iface);
+#ifdef LINUX
+        // GreOuterSourceCache::OwnerCheck: a GRE device other than the
+        // external one receives the packets with this outer header.
+        static bool GreDeviceOwnsOuter(UINT32 outerSrc, UINT32 outerDst, bool hasKey, UINT32 key,
+                                       void* userData);
+#endif // LINUX
         bool MaybeEnableUnderlayGreDemux(const ProtoAddress& groupAddr);
         bool EnableUnderlayGreDemux(const ProtoAddress& groupAddr, const char* ifaceName);
         void OnUnderlayGreCapture(ProtoChannel&              theChannel,
@@ -331,9 +852,23 @@ class SmfApp : public ProtoApp
                     {return proto_detour;}
 #endif // _PROTO_DETOUR
 
+#ifdef LINUX
+                // linkLocalReplicate tap, owned here so it closes with the device
+                void SetLinkLocalTap(LinkLocalTxTap* tap)
+                {
+                    if (tap != link_local_tap)
+                        delete link_local_tap;
+                    link_local_tap = tap;
+                }
+                LinkLocalTxTap* GetLinkLocalTap() const
+                    {return link_local_tap;}
+#endif // LINUX
+
                 enum TxStatus {TX_OK, TX_BLOCK,TX_ERROR};
-                TxStatus SendFrame(char* frame, unsigned int frameLen);
-                bool SendGrePayload(ProtoCap& cap, char* frame, unsigned int frameLength, unsigned int& numBytes);
+                TxStatus SendFrame(char* frame, unsigned int frameLen,
+                                   const ProtoAddress* skipGreRemote = NULL);
+                bool SendGrePayload(ProtoCap& cap, char* frame, unsigned int frameLength, unsigned int& numBytes,
+                                    const ProtoAddress* skipGreRemote = NULL);
                 bool SendGreToRemote(ProtoCap& cap, char* frame, unsigned int frameLength,
                                      const ProtoAddress& dest, unsigned int& numBytes);
 
@@ -372,6 +907,9 @@ class SmfApp : public ProtoApp
 #ifdef _PROTO_DETOUR
                 ProtoDetour*                proto_detour;
 #endif // _PROTO_DETOUR
+#ifdef LINUX
+                LinkLocalTxTap*             link_local_tap;
+#endif // LINUX
 
                 // Used to enforce output rate limit, if applicable (TBD - support per-CidElement rate control?)
                 double                      tx_rate_limit;  // in _bytes_ per second (-1.0 means no limit)
@@ -484,7 +1022,14 @@ class SmfApp : public ProtoApp
         std::set<unsigned int>      elastic_ack_joined;     // ifaces already in 224.0.0.55
         ProtoAddressList            underlay_join_groups;   // ujoin group -> underlay ifindex
         ProtoCap*                   underlay_gre_cap;       // GRE-in-mcast capture (unicast mGRE only)
+#ifdef LINUX
+        std::map<unsigned int, bool> link_local_setting;          // per-device linkLocalReplicate on/off
+        bool                        link_local_default;            // linkLocalReplicate for other devices
+#endif // LINUX
         ProtoAddressList            underlay_gre_groups;    // groups that need capture demux
+#ifdef LINUX
+        GreOuterSourceCache         gre_outer_cache;        // outer GRE source for collect_md devices
+#endif // LINUX
 #ifdef ADAPTIVE_ROUTING
         SmartController             smart_controller;
 #endif // ADAPTIVE_ROUTING
@@ -522,6 +1067,9 @@ SmfApp::InterfaceMechanism::InterfaceMechanism(Smf::Interface& iface, SmfPacket:
 #ifdef _PROTO_DETOUR
    proto_detour(NULL),
 #endif // _PROTO_DETOUR
+#ifdef LINUX
+   link_local_tap(NULL),
+#endif // LINUX
    tx_rate_limit(-1.0), serr_count(0)
 {
     tx_timer.SetRepeat(-1);
@@ -549,6 +1097,9 @@ void SmfApp::InterfaceMechanism::CloseDevice()
 
 void SmfApp::InterfaceMechanism::Close()
 {
+#ifdef LINUX
+    SetLinkLocalTap(NULL);
+#endif // LINUX
     CloseDevice();
 
 #ifdef _PROTO_DETOUR
@@ -711,11 +1262,13 @@ SmfApp::CidElement* SmfApp::InterfaceMechanism::GetNextTxElement(bool autoReset)
     return elem;
 }  // end  SmfApp::InterfaceMechanism::GetNetTxElement()
 
-bool SmfApp::InterfaceMechanism::SendGrePayload(ProtoCap& cap, char* frame, unsigned int frameLength, unsigned int& numBytes)
+bool SmfApp::InterfaceMechanism::SendGrePayload(ProtoCap& cap, char* frame, unsigned int frameLength, unsigned int& numBytes,
+                                                 const ProtoAddress* skipGreRemote)
 {
     // GRE inject is inner IP only. A wildcard-remote mGRE interface has no
     // single kernel dest; overlay multicast is sent once per mapped remote
-    // (unicast peers and/or an underlay multicast group).
+    // (unicast peers and/or an underlay multicast group). skipGreRemote is
+    // the peer this packet arrived from: that copy is not sent back.
     numBytes = frameLength - 14;
     char* payload = frame + 14;
     const bool overlayMcast = (0 != (0x01 & ((UINT8)frame[0])));
@@ -723,15 +1276,32 @@ bool SmfApp::InterfaceMechanism::SendGrePayload(ProtoCap& cap, char* frame, unsi
     if (overlayMcast)
         smf.GetTunnelUnicastRemotes(smf_iface.GetIndex(), dests);
     if (dests.IsEmpty())
+    {
+        const ProtoAddress& remote = cap.GetTunnelRemoteAddr();
+        if ((NULL != skipGreRemote) && skipGreRemote->IsValid() &&
+            remote.IsValid() && remote.IsUnicast() && remote.HostIsEqual(*skipGreRemote))
+        {
+            return true;
+        }
         return cap.Send(payload, numBytes);
+    }
 
     ProtoAddress saved = cap.GetTunnelRemoteAddr();
     bool success = false;
+    bool skippedIngress = false;
+    bool attempted = false;
     unsigned int sentBytes = 0;
     ProtoAddressList::Iterator it(dests);
     ProtoAddress peer;
     while (it.GetNextAddress(peer))
     {
+        if ((NULL != skipGreRemote) && skipGreRemote->IsValid() &&
+            peer.IsUnicast() && peer.HostIsEqual(*skipGreRemote))
+        {
+            skippedIngress = true;
+            continue;
+        }
+        attempted = true;
         unsigned int n = frameLength - 14;
         cap.SetTunnelRemoteAddr(peer);
         bool ok = cap.Send(payload, n);
@@ -749,6 +1319,12 @@ bool SmfApp::InterfaceMechanism::SendGrePayload(ProtoCap& cap, char* frame, unsi
         }
     }
     cap.SetTunnelRemoteAddr(saved);
+    if (!success && skippedIngress && !attempted)
+    {
+        // The only mapped peer was the one this packet arrived from.
+        numBytes = frameLength - 14;
+        return true;
+    }
     numBytes = success ? sentBytes : 0;
     return success;
 }  // end SmfApp::InterfaceMechanism::SendGrePayload()
@@ -770,7 +1346,8 @@ bool SmfApp::InterfaceMechanism::SendGreToRemote(ProtoCap& cap, char* frame, uns
     return ok;
 }  // end SmfApp::InterfaceMechanism::SendGreToRemote()
 
-SmfApp::InterfaceMechanism::TxStatus SmfApp::InterfaceMechanism::SendFrame(char* frame, unsigned int frameLength)
+SmfApp::InterfaceMechanism::TxStatus SmfApp::InterfaceMechanism::SendFrame(char* frame, unsigned int frameLength,
+                                                                         const ProtoAddress* skipGreRemote)
 {
     bool success = false;
     unsigned int numBytes = frameLength;
@@ -785,7 +1362,7 @@ SmfApp::InterfaceMechanism::TxStatus SmfApp::InterfaceMechanism::SendFrame(char*
         }
         else if (ProtoNet::IFACE_GRE == elem->GetProtoCap().GetInterfaceType())
         {
-            success = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes);
+            success = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes, skipGreRemote);
         }
         else if ((NULL != proto_vif) && !is_shadowing)
         {
@@ -815,7 +1392,7 @@ SmfApp::InterfaceMechanism::TxStatus SmfApp::InterfaceMechanism::SendFrame(char*
                 bool mirrorSuccess;
                 if (ProtoNet::IFACE_GRE == elem->GetProtoCap().GetInterfaceType())
                 {
-                    mirrorSuccess = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes);
+                    mirrorSuccess = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes, skipGreRemote);
                 }
                 else if (is_shadowing)
                 {
@@ -847,7 +1424,7 @@ SmfApp::InterfaceMechanism::TxStatus SmfApp::InterfaceMechanism::SendFrame(char*
                 numBytes = frameLength;
                 if (ProtoNet::IFACE_GRE == elem->GetProtoCap().GetInterfaceType())
                 {
-                    success = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes);
+                    success = SendGrePayload(elem->GetProtoCap(), frame, frameLength, numBytes, skipGreRemote);
                 }
                 else if (is_shadowing)
                 {
@@ -919,7 +1496,8 @@ bool SmfApp::InterfaceMechanism::OnTxTimeout(ProtoTimer& theTimer)
     if (NULL != frame)
     {
         // if so, send and resched timeout
-        InterfaceMechanism::TxStatus txStatus = SendFrame((char*)frame->AccessBuffer(), frame->GetLength());
+        const ProtoAddress* skip = frame->HasSkipGreRemote() ? &frame->GetSkipGreRemote() : NULL;
+        InterfaceMechanism::TxStatus txStatus = SendFrame((char*)frame->AccessBuffer(), frame->GetLength(), skip);
         if (InterfaceMechanism::TX_OK == txStatus)
         {
             frame = smf_iface.DequeuePacket();
@@ -934,6 +1512,7 @@ bool SmfApp::InterfaceMechanism::OnTxTimeout(ProtoTimer& theTimer)
                     if (0 != numBytes)
                     {
                         frame->SetLength(numBytes);
+                        frame->ClearSkipGreRemote();
                         bool priority = IsPriorityFrame(frame->AccessBuffer(), numBytes);
                         smf_iface.EnqueuePacket(*frame, priority, &pkt_pool);
                         if (smf_iface.QueueIsFull() && proto_vif->InputNotification())
@@ -1114,6 +1693,9 @@ SmfApp::SmfApp()
 #endif // ELASTIC_MCAST
    underlay_group_socket(ProtoSocket::UDP),
    underlay_gre_cap(NULL),
+#ifdef LINUX
+   link_local_default(false),
+#endif // LINUX
 #ifdef ADAPTIVE_ROUTING
    smart_controller(GetTimerMgr()),
 #endif  // ADAPTIVE_ROUTING
@@ -1225,6 +1807,7 @@ const char* const SmfApp::CMD_LIST[] =
     "-help",            "print help info an exit",
     "+idpd",            "{on | off}  : to do I-DPD when possible",
     "+igmpProxy",       "<ifaceList>  : mark interface(s) to send igmp joins for the groups we are interested to receive",
+    "+linkLocalReplicate",  "[<iface>,]{on | off}  : copy link-local multicast this router sends on mGRE device(s) to each mapped peer (default = off)",
     "+ihash",           "<algorithm> : to set ihash_only hash algorithm",
     "+instance",        "<instanceName> : sets our instance (control_pipe) name",
     "-ipv6",            "enable IPv6 support (must be first on command-line)",
@@ -3626,6 +4209,63 @@ bool SmfApp::OnCommand(const char* cmd, const char* val)
             iface->SetIgmpProxy(true);
         }
     }
+    else if (!strncmp("linkLocalReplicate", cmd, len))
+    {
+        // [<ifaceName>,]{on | off}
+        unsigned int ifaceIndex = 0;
+        const char* statePtr = strchr(val, ',');
+        if (NULL != statePtr)
+        {
+            char ifaceName[Smf::IF_NAME_MAX + 1];
+            size_t nameLen = statePtr - val;
+            if (nameLen > Smf::IF_NAME_MAX) nameLen = Smf::IF_NAME_MAX;
+            strncpy(ifaceName, val, nameLen);
+            ifaceName[nameLen] = '\0';
+            ifaceIndex = ProtoNet::GetInterfaceIndex(ifaceName);
+            if (0 == ifaceIndex)
+            {
+                PLOG(PL_ERROR, "OnCommand(linkLocalReplicate) error: invalid interface \"%s\"\n", ifaceName);
+                return false;
+            }
+            statePtr++;  // point past comma delimiter
+        }
+        else
+        {
+            statePtr = val;
+        }
+        bool state;
+        if (!strcmp("on", statePtr))
+        {
+            state = true;
+        }
+        else if (!strcmp("off", statePtr))
+        {
+            state = false;
+        }
+        else
+        {
+            PLOG(PL_ERROR, "OnCommand(linkLocalReplicate) error: invalid state \"%s\"\n", statePtr);
+            return false;
+        }
+#ifdef LINUX
+        if (0 != ifaceIndex)
+            link_local_setting[ifaceIndex] = state;
+        else
+            link_local_default = state;
+        // Apply to the devices this changes; others pick it up when added.
+        Smf::InterfaceList::Iterator iterator(smf.AccessInterfaceList());
+        Smf::Interface* iface;
+        while (NULL != (iface = iterator.GetNextItem()))
+        {
+            if ((0 != ifaceIndex) ? (iface->GetIndex() == ifaceIndex)
+                                  : (0 == link_local_setting.count(iface->GetIndex())))
+                UpdateLinkLocalReplicate(*iface);
+        }
+#else
+        if (state)
+            PLOG(PL_WARN, "OnCommand(linkLocalReplicate) warning: only supported on Linux\n");
+#endif // if/else LINUX
+    }
 #ifdef _PROTO_DETOUR
     else if (!strncmp("resequence", cmd, len))
     {
@@ -4547,10 +5187,61 @@ bool SmfApp::ParseRouteList(const char* routeList)
 }  // end SmfApp::ParseRouteList()
 
 
+void SmfApp::MarkKernelGre(Smf::Interface& iface)
+{
+    iface.SetKernelGre(true);
+    bool collectMd = false;
+    ProtoAddress remote;
+    ProtoNet::GetInterfaceType(iface.GetIndex(), NULL, &remote, &collectMd);
+    // Point-to-point GRE has one unicast remote, which is the previous
+    // hop. Every other GRE device needs the per-packet outer source.
+    bool multipoint = collectMd || !remote.IsValid() || !remote.IsUnicast();
+    bool groupRemote = !collectMd && remote.IsValid() && remote.IsMulticast();
+    iface.SetGreMultipoint(multipoint, groupRemote, collectMd);
+#ifdef LINUX
+    // The endpoints and input key the kernel matches inbound GRE against,
+    // to tell this device's packets from an external device's.
+    struct ip_tunnel_parm parm;
+    struct ifreq ifr;
+    memset(&parm, 0, sizeof(parm));
+    memset(&ifr, 0, sizeof(ifr));
+    ifr.ifr_data = (char*)&parm;
+    int tunFd = socket(AF_INET, SOCK_DGRAM, 0);
+    if ((tunFd >= 0) && (NULL != if_indextoname(iface.GetIndex(), ifr.ifr_name)) &&
+        (0 == ioctl(tunFd, SIOCGETTUNNEL, &ifr)))
+        iface.SetGreRxMatch(parm.iph.saddr, parm.iph.daddr, 0 != (parm.i_flags & GRE_KEY), parm.i_key);
+    else if (!collectMd)
+        PLOG(PL_WARN, "nrlsmf: warning: cannot read GRE tunnel parameters of %s: %s\n",
+             iface.GetNameStr(), GetErrorString());
+    if (tunFd >= 0)
+        close(tunFd);
+    // Only an external device needs the raw GRE socket: on the others the
+    // packet capture reports the outer source. The socket gets a copy of
+    // every inbound GRE packet, which makes the kernel skip GRO on them.
+    if (collectMd && !gre_outer_cache.IsOpen() && TestNoGreOuterSocket())
+    {
+        PLOG(PL_WARN, "nrlsmf: test: not reading outer GRE sources for %s\n", iface.GetNameStr());
+    }
+    else if (collectMd && !gre_outer_cache.IsOpen())
+    {
+        gre_outer_cache.SetKeepUnicast(smf.GetUnicastEnabled() || smf.GetAdaptiveRouting());
+        if (gre_outer_cache.Open())
+            PLOG(PL_INFO, "nrlsmf: reading outer GRE sources for external GRE device %s\n",
+                 iface.GetNameStr());
+        else
+            PLOG(PL_WARN, "nrlsmf: warning: cannot read outer GRE sources for %s; "
+                 "previous hop falls back to the packet capture\n", iface.GetNameStr());
+    }
+    UpdateLinkLocalReplicate(iface);
+#endif // LINUX
+}  // end SmfApp::MarkKernelGre()
+
 #ifdef ELASTIC_MCAST
 bool SmfApp::JoinElasticAckGroup(Smf::Interface& iface, const char* ifaceName)
 {
-    if (!iface.IsGRE())
+    // Join the elastic address on kernel GRE even when no tunnel local
+    // is mapped yet. IsGRE() is false until that address is known.
+    if (!iface.IsGRE() && !iface.IsKernelGre())
         return true;
     if (elastic_ack_joined.count(iface.GetIndex()) != 0)
         return true;
@@ -4562,9 +5253,17 @@ bool SmfApp::JoinElasticAckGroup(Smf::Interface& iface, const char* ifaceName)
     }
     if (!underlay_group_socket.JoinGroup(ElasticAck::ELASTIC_ADDR, ifaceName))
     {
-        PLOG(PL_ERROR, "SmfApp::JoinElasticAckGroup() error: join %s on %s failed\n",
+        // A mapped GRE join failure is an error. An unmapped device may
+        // not be ready to join yet, so warn and continue.
+        if (iface.IsGRE())
+        {
+            PLOG(PL_ERROR, "SmfApp::JoinElasticAckGroup() error: join %s on %s failed\n",
+                 ElasticAck::ELASTIC_ADDR.GetHostString(), ifaceName);
+            return false;
+        }
+        PLOG(PL_WARN, "SmfApp::JoinElasticAckGroup() warning: join %s on %s failed\n",
              ElasticAck::ELASTIC_ADDR.GetHostString(), ifaceName);
-        return false;
+        return true;
     }
     elastic_ack_joined.insert(iface.GetIndex());
     return true;
@@ -4618,6 +5317,22 @@ bool SmfApp::GreDeviceIsUnicastMgre(Smf::Interface& iface)
         return true;
     return kernRemote.IsUnicast();
 }  // end SmfApp::GreDeviceIsUnicastMgre()
+
+#ifdef LINUX
+bool SmfApp::GreDeviceOwnsOuter(UINT32 outerSrc, UINT32 outerDst, bool hasKey, UINT32 key,
+                                void* userData)
+{
+    SmfApp* app = static_cast<SmfApp*>(userData);
+    Smf::InterfaceList::Iterator iterator(app->smf.AccessInterfaceList());
+    Smf::Interface* iface;
+    while (NULL != (iface = iterator.GetNextInterface()))
+    {
+        if (iface->GreRxMatches(outerSrc, outerDst, hasKey, key))
+            return true;
+    }
+    return false;
+}  // end SmfApp::GreDeviceOwnsOuter()
+#endif // LINUX
 
 bool SmfApp::MaybeEnableUnderlayGreDemux(const ProtoAddress& groupAddr)
 {
@@ -4712,6 +5427,10 @@ void SmfApp::OnUnderlayGreCapture(ProtoChannel&              theChannel,
         ip4.GetDstAddr(dst);
         if (!underlay_gre_groups.Contains(dst))
             continue;
+        // The outer source is the previous hop on this tunnel. Read it now:
+        // the inner packet is copied over this buffer below.
+        ProtoAddress outerSrc;
+        ip4.GetSrcAddr(outerSrc);
 
         unsigned int ipHdrLen = ip4.GetHeaderLength();
         unsigned int greBytes = ethPkt.GetPayloadLength();
@@ -4750,7 +5469,7 @@ void SmfApp::OnUnderlayGreCapture(ProtoChannel&              theChannel,
         outEth.InitIntoBuffer(ethBuffer, 14 + innerLen);
         outEth.SetType(ProtoPktETH::IP);
         outEth.SetPayloadLength(innerLen);
-        HandleInboundPacket(alignedBuffer, 14 + innerLen, greCap);
+        HandleInboundPacket(alignedBuffer, 14 + innerLen, greCap, &outerSrc);
     }
 }  // end SmfApp::OnUnderlayGreCapture()
 
@@ -4800,6 +5519,22 @@ void SmfApp::ClearLearnedTunnelNeighbors(Smf::Interface& iface)
     iface.ClearLearnedOverlays();
 }  // end SmfApp::ClearLearnedTunnelNeighbors()
 
+// True when a learned overlay still maps to "underlay". A peer can have
+// several overlay addresses (IPv4 and IPv6 link-local, say) on one
+// underlay address, and stays a tunnel peer until the last one goes.
+static bool LearnedUnderlayInUse(ProtoAddressList& learned, const ProtoAddress& underlay)
+{
+    ProtoAddress overlay;
+    ProtoAddressList::Iterator it(learned);
+    while (it.GetNextAddress(overlay))
+    {
+        const ProtoAddress* other = static_cast<const ProtoAddress*>(learned.GetUserData(overlay));
+        if ((NULL != other) && other->HostIsEqual(underlay))
+            return true;
+    }
+    return false;
+}  // end LearnedUnderlayInUse()
+
 void SmfApp::UpdateLearnedTunnelPeer(Smf::Interface&     iface,
                                      const ProtoAddress& overlay,
                                      const ProtoAddress& underlay,
@@ -4825,9 +5560,10 @@ void SmfApp::UpdateLearnedTunnelPeer(Smf::Interface&     iface,
     {
         if (NULL != oldUnderlay)
         {
-            smf.ClearTunnelSource(local, *oldUnderlay, false, true);
-            delete const_cast<ProtoAddress*>(oldUnderlay);
             learned.Remove(overlay);
+            if (!LearnedUnderlayInUse(learned, *oldUnderlay))
+                smf.ClearTunnelSource(local, *oldUnderlay, false, true);
+            delete const_cast<ProtoAddress*>(oldUnderlay);
         }
         return;
     }
@@ -4837,9 +5573,10 @@ void SmfApp::UpdateLearnedTunnelPeer(Smf::Interface&     iface,
 
     if (NULL != oldUnderlay)
     {
-        smf.ClearTunnelSource(local, *oldUnderlay, false, true);
-        delete const_cast<ProtoAddress*>(oldUnderlay);
         learned.Remove(overlay);
+        if (!LearnedUnderlayInUse(learned, *oldUnderlay))
+            smf.ClearTunnelSource(local, *oldUnderlay, false, true);
+        delete const_cast<ProtoAddress*>(oldUnderlay);
     }
 
     ProtoAddress* stored = new ProtoAddress(underlay);
@@ -5367,6 +6104,7 @@ Smf::Interface* SmfApp::GetInterface(const char* ifName, unsigned int ifIndex)
     // if if is a GRE interface, record its tunnel local addr for SMF operations
     if (ProtoNet::IFACE_GRE == mech->GetPrincipalElement()->GetProtoCap().GetInterfaceType())
     {
+        MarkKernelGre(*iface);
         const ProtoAddress& localAddr = mech->GetPrincipalElement()->GetProtoCap().GetTunnelLocalAddr();
         const ProtoAddress& remoteAddr = mech->GetPrincipalElement()->GetProtoCap().GetTunnelRemoteAddr();
         TRACE("SmfApp::GetInterface() GRE interface %s local:%s", ifName, localAddr.GetHostString());
@@ -6266,6 +7004,7 @@ Smf::Interface* SmfApp::AddDevice(const char* vifName, const char* ifaceNameAndF
     InterfaceMechanism* mech = static_cast<InterfaceMechanism*>(iface->GetExtension());
     if (ProtoNet::IFACE_GRE == mech->GetPrincipalElement()->GetProtoCap().GetInterfaceType())
     {
+        MarkKernelGre(*iface);
         const ProtoAddress& localAddr = mech->GetPrincipalElement()->GetProtoCap().GetTunnelLocalAddr();
         const ProtoAddress& remoteAddr = mech->GetPrincipalElement()->GetProtoCap().GetTunnelRemoteAddr();
         if (localAddr.IsValid() && !localAddr.HostIsEqual(PROTO_ADDR_ANY) && !localAddr.HostIsEqual(PROTO_ADDR_ANY6) && remoteAddr.IsValid())
@@ -8208,6 +8947,128 @@ void SmfApp::OnPktOutput(ProtoChannel&              theChannel,
     //  (Also opportunity to do multicast mirror, etc)
 }  // end SmfApp::OnPktOutput()
 
+#ifdef LINUX
+// A multipoint GRE device with no remote at all: the kernel sends
+// link-local multicast there with the group as the outer destination.
+bool SmfApp::LinkLocalReplicateApply(const Smf::Interface& iface)
+{
+    return iface.IsKernelGre() && iface.IsMultipointGre() &&
+           !iface.HasGreGroupRemote() && !iface.IsExternalGre();
+}  // end SmfApp::LinkLocalReplicateApply()
+
+void SmfApp::UpdateLinkLocalReplicate(Smf::Interface& iface)
+{
+    std::map<unsigned int, bool>::const_iterator it = link_local_setting.find(iface.GetIndex());
+    bool state = (link_local_setting.end() != it) ? it->second : link_local_default;
+    if (state && LinkLocalReplicateApply(iface))
+        EnableLinkLocalReplicate(iface);
+    else
+        DisableLinkLocalReplicate(iface);
+}  // end SmfApp::UpdateLinkLocalReplicate()
+
+bool SmfApp::EnableLinkLocalReplicate(Smf::Interface& iface)
+{
+    InterfaceMechanism* mech = static_cast<InterfaceMechanism*>(iface.GetExtension());
+    if (NULL == mech)
+        return false;
+    if (NULL == mech->GetLinkLocalTap())
+    {
+        LinkLocalTxTap* tap = new LinkLocalTxTap(iface.GetIndex());
+        tap->SetNotifier(static_cast<ProtoChannel::Notifier*>(&dispatcher));
+        tap->SetListener(this, &SmfApp::OnLinkLocalTx);
+        if (!tap->Open())
+        {
+            PLOG(PL_WARN, "SmfApp::EnableLinkLocalReplicate() warning: cannot copy link-local "
+                 "multicast on %s: %s\n", iface.GetNameStr(), GetErrorString());
+            delete tap;
+            return false;
+        }
+        mech->SetLinkLocalTap(tap);
+        PLOG(PL_INFO, "nrlsmf: copying link-local multicast sent on %s to each mapped peer\n",
+             iface.GetNameStr());
+    }
+    iface.SetLinkLocalReplicate(true);
+    return true;
+}  // end SmfApp::EnableLinkLocalReplicate()
+
+void SmfApp::DisableLinkLocalReplicate(Smf::Interface& iface)
+{
+    iface.SetLinkLocalReplicate(false);
+    InterfaceMechanism* mech = static_cast<InterfaceMechanism*>(iface.GetExtension());
+    if ((NULL == mech) || (NULL == mech->GetLinkLocalTap()))
+        return;
+    mech->SetLinkLocalTap(NULL);
+    PLOG(PL_INFO, "nrlsmf: stopped copying link-local multicast sent on %s\n", iface.GetNameStr());
+}  // end SmfApp::DisableLinkLocalReplicate()
+
+void SmfApp::OnLinkLocalTx(ProtoChannel&              theChannel,
+                           ProtoChannel::Notification notifyType)
+{
+    if (ProtoChannel::NOTIFY_INPUT != notifyType)
+        return;
+    LinkLocalTxTap& tap = static_cast<LinkLocalTxTap&>(theChannel);
+    UINT32 alignedBuffer[BUFFER_MAX/sizeof(UINT32)];
+    for (;;)
+    {
+        unsigned int numBytes = sizeof(alignedBuffer);
+        if (!tap.Recv((char*)alignedBuffer, numBytes))
+            break;
+        CopyLinkLocalToPeers(tap, (char*)alignedBuffer, numBytes);
+    }
+}  // end SmfApp::OnLinkLocalTx()
+
+// "linkLocalReplicate": the kernel sends link-local multicast on a GRE device
+// with no remote using the group itself as the outer destination, and no
+// GRE device without a remote decapsulates that. Copy what this router
+// sends there to each mapped unicast peer: a unicast-outer copy is
+// decapsulated and delivered like any packet from that peer. Only
+// locally sent packets are copied, never received ones. 224.0.0.55 is
+// left out: nrlsmf already sends elastic acknowledgements per peer.
+void SmfApp::CopyLinkLocalToPeers(LinkLocalTxTap& tap, char* ipData, unsigned int ipLen)
+{
+    Smf::Interface* iface = smf.GetInterface(tap.GetIfIndex());
+    if ((NULL == iface) || !iface->GetLinkLocalReplicate() || iface->IsExternalGre())
+        return;
+    InterfaceMechanism* mech = static_cast<InterfaceMechanism*>(iface->GetExtension());
+    CidElement* elem = (NULL != mech) ? mech->GetPrincipalElement() : NULL;
+    if (NULL == elem)
+        return;
+    ProtoCap& cap = elem->GetProtoCap();
+    const ProtoAddress& deviceRemote = cap.GetTunnelRemoteAddr();
+    if (deviceRemote.IsValid() && !deviceRemote.IsUnspecified())
+        return;  // the kernel already sends to this device's one remote
+    ProtoPktIP ipPkt;
+    if (!ipPkt.InitFromBuffer(ipLen, (UINT32*)ipData, ipLen) || (4 != ipPkt.GetVersion()))
+        return;
+    ProtoPktIPv4 ip4Pkt(ipPkt);
+    ProtoAddress dstAddr, srcAddr;
+    ip4Pkt.GetDstAddr(dstAddr);
+    ip4Pkt.GetSrcAddr(srcAddr);
+    if (!dstAddr.IsMulticast() || !dstAddr.IsLinkLocal() || !smf.IsOwnAddress(srcAddr))
+        return;
+#ifdef ELASTIC_MCAST
+    if (dstAddr.HostIsEqual(ElasticAck::ELASTIC_ADDR))
+        return;
+#endif // ELASTIC_MCAST
+    ProtoAddressList dests;
+    smf.GetTunnelUnicastRemotes(iface->GetIndex(), dests);
+    ProtoAddressList::Iterator it(dests);
+    ProtoAddress peer;
+    while (it.GetNextAddress(peer))
+    {
+        if (!peer.IsUnicast() || (ProtoAddress::IPv4 != peer.GetType()) ||
+            peer.HostIsEqual(cap.GetTunnelLocalAddr()))
+            continue;
+        if (tap.SendTo(ipData, ip4Pkt.GetLength(), peer))
+            PLOG(PL_DETAIL, "SmfApp::CopyLinkLocalToPeers() %s: %s copy to %s\n",
+                 iface->GetNameStr(), dstAddr.GetHostString(), peer.GetHostString());
+        else
+            PLOG(PL_WARN, "SmfApp::CopyLinkLocalToPeers() %s: copy to %s failed: %s\n",
+                 iface->GetNameStr(), peer.GetHostString(), GetErrorString());
+    }
+}  // end SmfApp::CopyLinkLocalToPeers()
+#endif // LINUX
+
 // This is the notification handler called when pcap packets are received
 void SmfApp::OnPktCapture(ProtoChannel&              theChannel,
 	                      ProtoChannel::Notification notifyType)
@@ -8262,8 +9123,45 @@ void SmfApp::OnPktCapture(ProtoChannel&              theChannel,
                 ethPkt.SetPayloadLength(numBytes);
                 numBytes += 14;
             }
+            // External GRE: look up the outer source the raw GRE socket
+            // saw for this packet (the previous hop on the tunnel).
+            ProtoAddress outerSrc;
+            bool haveOuterSrc = false;
+#ifdef LINUX
+            Smf::Interface* capIface = reinterpret_cast<Smf::Interface*>((void*)cap.GetUserData());
+            if ((ProtoNet::IFACE_GRE == cap.GetInterfaceType()) && gre_outer_cache.IsOpen())
+            {
+                // The raw socket also gets copies of what other GRE devices
+                // receive, so every GRE capture drains it.
+                gre_outer_cache.Drain();
+                const UINT8* inner = (const UINT8*)ethBuffer + 14;
+                if ((NULL != capIface) && capIface->IsExternalGre())
+                {
+                    gre_outer_cache.SetKeepUnicast(smf.GetUnicastEnabled() || smf.GetAdaptiveRouting());
+                    // Packets the raw socket's filter drops have no outer source.
+                    if (gre_outer_cache.Keeps(inner, numBytes - 14))
+                    {
+                        haveOuterSrc = gre_outer_cache.Lookup(inner, numBytes - 14, outerSrc,
+                                                              GreDeviceOwnsOuter, this);
+                        if (!haveOuterSrc)
+                            PLOG(PL_DEBUG, "SmfApp::OnPktCapture() %s: outer GRE source not found\n",
+                                 capIface->GetNameStr());
+                    }
+                }
+                else if (gre_outer_cache.Keeps(inner, numBytes - 14))
+                {
+                    // This device has the outer source already, so its
+                    // raw copy must not be left for an external device.
+                    const ProtoAddress& configured = cap.GetTunnelRemoteAddr();
+                    if (configured.IsValid() && configured.IsUnicast())
+                        gre_outer_cache.Discard(inner, numBytes - 14, configured);
+                    else
+                        gre_outer_cache.Discard(inner, numBytes - 14, cap.GetPacketRemoteAddr());
+                }
+            }
+#endif // LINUX
             PLOG(PL_DETAIL, "SmfApp::OnPktCapture() calling HandleInboundPacket\n");
-            HandleInboundPacket(alignedBuffer, numBytes, cap);
+            HandleInboundPacket(alignedBuffer, numBytes, cap, haveOuterSrc ? &outerSrc : NULL);
         }  // end while(1)  (reading ProtoTap device loop)
     }
     else if (ProtoChannel::NOTIFY_OUTPUT == notifyType)
@@ -8286,7 +9184,8 @@ void SmfApp::OnPktCapture(ProtoChannel&              theChannel,
             ASSERT(NULL != frame);
             // Note SendFrame() will re-enqueue frame and
             // restart output notification if blocked
-            SendFrame(*iface, (char*)frame->GetBuffer(), frame->GetLength());
+            const ProtoAddress* skip = frame->HasSkipGreRemote() ? &frame->GetSkipGreRemote() : NULL;
+            SendFrame(*iface, (char*)frame->GetBuffer(), frame->GetLength(), skip);
             if (mech->OutputNotification() || txTimer.IsActive() || (0.0 == mech->GetTxRateLimit())) break;
         }
         if ((NULL != vif) && !vif->InputNotification())
@@ -8307,7 +9206,8 @@ void SmfApp::OnPktCapture(ProtoChannel&              theChannel,
 }  // end SmfApp::OnPktCapture()
 
 // Forward IP packet encapsulated in ETH frame using "ProtoCap" (i.e. pcap or similar) device
-bool SmfApp::ForwardFrame(unsigned int dstCount, unsigned int* dstIfIndices, char* frameBuffer, unsigned int frameLength)
+bool SmfApp::ForwardFrame(unsigned int dstCount, unsigned int* dstIfIndices, char* frameBuffer, unsigned int frameLength,
+                          unsigned int srcIfIndex, const ProtoAddress* skipGreRemote)
 {
     bool result = false;
     for (unsigned int i = 0; i < dstCount; i++)
@@ -8317,7 +9217,10 @@ bool SmfApp::ForwardFrame(unsigned int dstCount, unsigned int* dstIfIndices, cha
         int dstIfIndex = dstIfIndices[i];
         Smf::Interface* dstIface = smf.GetInterface(dstIfIndex);
         ASSERT(NULL != dstIface);
-        result |= SendFrame(*dstIface, frameBuffer, frameLength);
+        const ProtoAddress* skip = NULL;
+        if ((NULL != skipGreRemote) && ((unsigned int)dstIfIndex == srcIfIndex))
+            skip = skipGreRemote;
+        result |= SendFrame(*dstIface, frameBuffer, frameLength, skip);
     }  // end for (...)
     return result;
 }  // end SmfApp::ForwardFrame()
@@ -8406,7 +9309,8 @@ bool SmfApp::SendFrameTo(unsigned int ifaceIndex, char* frameBuffer, unsigned in
 }  // end SmfApp::SendFrameTo()
 
 // Forward IP packet encapsulated in ETH frame using "ProtoCap" (i.e. pcap or similar) device
-bool SmfApp::SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int frameLength)
+bool SmfApp::SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int frameLength,
+                       const ProtoAddress* skipGreRemote)
 {
     InterfaceMechanism* mech = static_cast<InterfaceMechanism*>(iface.GetExtension());
     // Iterate over tx-enabled CidElements
@@ -8424,6 +9328,10 @@ bool SmfApp::SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int fr
             {
                 memcpy(pkt->AccessBuffer(), frameBuffer, frameLength);
                 pkt->SetLength(frameLength);
+                if ((NULL != skipGreRemote) && skipGreRemote->IsValid())
+                    pkt->SetSkipGreRemote(*skipGreRemote);
+                else
+                    pkt->ClearSkipGreRemote();
                 bool priority = IsPriorityFrame(pkt->AccessBuffer(), pkt->GetLength());
                 if (iface.EnqueuePacket(*pkt, priority, &pkt_pool))
                 {
@@ -8441,7 +9349,7 @@ bool SmfApp::SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int fr
     }
     else
     {
-        InterfaceMechanism::TxStatus txStatus = mech->SendFrame(frameBuffer, frameLength);
+        InterfaceMechanism::TxStatus txStatus = mech->SendFrame(frameBuffer, frameLength, skipGreRemote);
         if (InterfaceMechanism::TX_OK == txStatus)
         {
             double txRateLimit = mech->GetTxRateLimit();
@@ -8485,6 +9393,10 @@ bool SmfApp::SendFrame(Smf::Interface& iface, char* frameBuffer, unsigned int fr
                 {
                     memcpy(pkt->AccessBuffer(), frameBuffer, frameLength);
                     pkt->SetLength(frameLength);
+                    if ((NULL != skipGreRemote) && skipGreRemote->IsValid())
+                        pkt->SetSkipGreRemote(*skipGreRemote);
+                    else
+                        pkt->ClearSkipGreRemote();
                     bool priority = IsPriorityFrame(pkt->AccessBuffer(), pkt->GetLength());
                     if (iface.EnqueuePacket(*pkt, priority, &pkt_pool))
                     {
@@ -8571,11 +9483,44 @@ void SmfApp::HandleIGMP(ProtoPktIGMP igmpMsg, Smf::Interface& iface, bool inboun
     }
 }  // end SmfApp::HandleIGMP()
 
+// The packet capture on a GRE device reports the outer GRE source as the
+// link-layer source. In case it reports the inner IP source instead (the
+// NRLSMF_TEST_CAPTURE_INNER_SRC test hook does), accept the captured
+// source as the previous hop only when it is not the inner source, or
+// when it is a known peer on this tunnel (a neighbor that originated the
+// packet itself).
+bool SmfApp::CaptureSourceIsOuter(Smf::Interface& iface, const ProtoAddress& capSrc,
+                                  ProtoPktETH& ethPkt)
+{
+    ProtoPktIP ipPkt;
+    if (!ipPkt.InitFromBuffer(ethPkt.GetPayloadLength(), ethPkt.AccessPayload(),
+                              ethPkt.GetPayloadLength()))
+        return true;
+    ProtoAddress innerSrc;
+    if (4 == ipPkt.GetVersion())
+        ProtoPktIPv4(ipPkt).GetSrcAddr(innerSrc);
+    else if (6 == ipPkt.GetVersion())
+        ProtoPktIPv6(ipPkt).GetSrcAddr(innerSrc);
+    if (!innerSrc.IsValid() || !innerSrc.HostIsEqual(capSrc))
+        return true;
+    if (iface.IsTunnelNeighbor(capSrc))
+        return true;
+#ifdef ELASTIC_MCAST
+    ProtoAddress peer;
+    if (smf.FindTunnelUnicastPeer(iface.GetIndex(), capSrc, peer))
+        return true;
+#endif // ELASTIC_MCAST
+    PLOG(PL_DEBUG, "SmfApp::HandleInboundPacket() %s: captured source %s is the inner source, "
+         "not a GRE neighbor; previous hop unknown\n", iface.GetNameStr(), capSrc.GetHostString());
+    return false;
+}  // end SmfApp::CaptureSourceIsOuter()
+
 // returns "true" if packet is destined for local host.  This will be the case for multicast packets
 // and unicast packets destined for the local host.
 // TODO: Currently the unicast packets follow the former path through OnPktIntercept() and are NOT processed
 // through HandleInboundPacket()
-bool SmfApp::HandleInboundPacket(UINT32* alignedBuffer, unsigned int numBytes, ProtoCap& srcCap)
+bool SmfApp::HandleInboundPacket(UINT32* alignedBuffer, unsigned int numBytes, ProtoCap& srcCap,
+                                 const ProtoAddress* outerSrc)
 {
     // NOTE:  The "alignedBuffer" has 256*4 + 2 bytes of extra space at head for an "smfPkt" header to be
     //        be prepended by "ForwardToTap()" if needed.  The "ethBuffer" is a UINT16 pointer offset
@@ -8608,15 +9553,36 @@ bool SmfApp::HandleInboundPacket(UINT32* alignedBuffer, unsigned int numBytes, P
     bool srcCapIsGRE = (ProtoNet::IFACE_GRE == srcCap.GetInterfaceType());
     if (srcCapIsGRE)
     {
-        // Configured remote is INADDR_ANY for mGRE; use the per-packet
-        // GRE outer source so each neighbor has a distinct previous hop.
-        prevHopAddr = srcCap.GetTunnelRemoteAddr();
-        if (TunnelAddrUnspecified(prevHopAddr))
+        // The previous hop is the outer GRE source of this packet:
+        //  - a caller that parsed the outer header passes it (underlay
+        //    multicast demux, or the raw GRE socket on external GRE);
+        //  - point-to-point GRE has exactly one unicast remote;
+        //  - otherwise, the source the packet capture reports.
+        // A wildcard (0.0.0.0) or multicast-group remote is never a
+        // previous hop: every neighbor on the tunnel would share it.
+        const ProtoAddress& configured = srcCap.GetTunnelRemoteAddr();
+        ProtoAddress pktRemote = srcCap.GetPacketRemoteAddr();
+        if (TestCaptureInnerSrc())
         {
-            const ProtoAddress& pktRemote = srcCap.GetPacketRemoteAddr();
-            if (pktRemote.IsValid() && !TunnelAddrUnspecified(pktRemote))
-                prevHopAddr = pktRemote;
+            ProtoPktIP innerPkt;
+            if (innerPkt.InitFromBuffer(ethPkt.GetPayloadLength(), ethPkt.AccessPayload(),
+                                        ethPkt.GetPayloadLength()) &&
+                (4 == innerPkt.GetVersion()))
+                ProtoPktIPv4(innerPkt).GetSrcAddr(pktRemote);
         }
+        if ((NULL != outerSrc) && outerSrc->IsValid() && outerSrc->IsUnicast())
+            prevHopAddr = *outerSrc;
+        else if (configured.IsValid() && configured.IsUnicast())
+            prevHopAddr = configured;
+        else if (pktRemote.IsValid() && pktRemote.IsUnicast() &&
+                 CaptureSourceIsOuter(*srcIface, pktRemote, ethPkt))
+            prevHopAddr = pktRemote;
+        else if (configured.IsValid() && (ProtoAddress::IPv6 == configured.GetType()))
+            prevHopAddr = PROTO_ADDR_ANY6;
+        else
+            prevHopAddr = PROTO_ADDR_ANY;
+        if (prevHopAddr.IsUnicast())
+            srcIface->NoteTunnelNeighbor(prevHopAddr);
         nextHopAddr = srcCap.GetTunnelLocalAddr();
     }
     else
@@ -8824,7 +9790,14 @@ bool SmfApp::HandleInboundPacket(UINT32* alignedBuffer, unsigned int numBytes, P
             if (reliable)
                 smf.CachePacket(*dstIface, sequence, (char*)ethPkt.GetBuffer(), ethPkt.GetLength());
         }
-        if (!SendFrame(*dstIface, (char*)ethPkt.GetBuffer(), ethPkt.GetLength()))
+        // mGRE without layered still forwards on the arrival device, but
+        // not back to the peer that sent this packet.
+        const ProtoAddress* skipGreRemote = NULL;
+        if (srcCapIsGRE && (dstIface->GetIndex() == srcIfIndex) &&
+            prevHopAddr.IsValid() && prevHopAddr.IsUnicast() &&
+            (ProtoAddress::ETH != prevHopAddr.GetType()))
+            skipGreRemote = &prevHopAddr;
+        if (!SendFrame(*dstIface, (char*)ethPkt.GetBuffer(), ethPkt.GetLength(), skipGreRemote))
         {
             char ifaceName[32], dstIfaceName[32];
             ifaceName[31] = dstIfaceName[31] = '\0';
@@ -8863,7 +9836,12 @@ bool SmfApp::HandleInboundPacket(UINT32* alignedBuffer, unsigned int numBytes, P
 #endif // _PROTO_DETOUR
         else
         {
-            if (!ForwardFrame(dstCount, dstIfIndices, (char*)ethPkt.GetBuffer(), ethPkt.GetLength()))
+            const ProtoAddress* skipGreRemote = NULL;
+            if (srcCapIsGRE && prevHopAddr.IsValid() && prevHopAddr.IsUnicast() &&
+                (ProtoAddress::ETH != prevHopAddr.GetType()))
+                skipGreRemote = &prevHopAddr;
+            if (!ForwardFrame(dstCount, dstIfIndices, (char*)ethPkt.GetBuffer(), ethPkt.GetLength(),
+                              srcIfIndex, skipGreRemote))
             {
                 PLOG(PL_ERROR, "SmfApp::HandleInboundPacket() error: unable to forward packet via ProtoCap device\n");
             }
@@ -9048,6 +10026,7 @@ void SmfApp::MonitorEventHandler(ProtoChannel&               theChannel,
             ProtoAddress remoteAddr;
             if (ProtoNet::IFACE_GRE == ProtoNet::GetInterfaceType(ifIndex, &localAddr, &remoteAddr))
             {
+                MarkKernelGre(*iface);
                 // Only add tunnel addressing when local endpoint is valid
                 // (nrlsmf "address" command will be needed to separately set tunnel endpoint information
                 //  such as when "external" mode "metadata" lightweight GRE tunnels are used)
@@ -9062,6 +10041,22 @@ void SmfApp::MonitorEventHandler(ProtoChannel&               theChannel,
                 {
                     PLOG(PL_WARN, "SmfApp::MonitorEventHandler() warning: GRE interface '%s' missing tunnel endpoint addressing. (must map it)\n", ifName);
                 }
+#ifdef ELASTIC_MCAST
+                // Interface may already be in an elastic group from before
+                // the kernel reported it as GRE (tunnel plugin came up late).
+                // Joined after the endpoints are recorded so a failed join on
+                // a mapped device is reported as an error.
+                Smf::InterfaceGroupList::Iterator grouperator(smf.AccessInterfaceGroupList());
+                Smf::InterfaceGroup* group;
+                while (NULL != (group = grouperator.GetNextItem()))
+                {
+                    if (group->GetElasticMulticast() && group->Contains(*iface))
+                    {
+                        JoinElasticAckGroup(*iface, ifName);
+                        break;
+                    }
+                }
+#endif // ELASTIC_MCAST
             }
             if (!ifaceAddrList.AddList(addrList))
             {

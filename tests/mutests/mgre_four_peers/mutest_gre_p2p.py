@@ -53,7 +53,12 @@ import sys
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
+from all_host_mcast import check_all_host_mcast
+from all_host_mcast import host_endpoints
+from four_peer_hosts import HOST_LANS
 from four_peer_hosts import cleanup_iperf
+from four_peer_hosts import count_gre_pkts
+from four_peer_hosts import count_overlay_mcast_pkts
 from four_peer_hosts import setup_host_lan
 from four_peer_hosts import start_host_mcast_client
 from four_peer_hosts import start_overlay_mcast_servers
@@ -245,6 +250,49 @@ RECEIVERS = ("h1",)
 start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
+
+section("[P2P] The only tunnel peer is not sent a copy of what it sent")
+
+# Drop layered on r1. A point-to-point tunnel still must not send the
+# packet back to r0; h1 keeps receiving it off the host LAN.
+step("r1", "pkill nrlsmf || true")
+wait_step(
+    "r1",
+    "pgrep -af nrlsmf || true",
+    match="",
+    desc="r1 nrlsmf stopped",
+    timeout=15,
+)
+step(
+    "r1",
+    "nrlsmf debug 4 "
+    "instance smf-r1-p2p "
+    f"add overlay,cf,eth1,{GRE_DEV} "
+    "&> nrlsmf-gre-p2p-nlayer.log &",
+)
+wait_step(
+    "r1",
+    'pgrep -af "nrlsmf.*instance smf-r1-p2p"',
+    match="smf-r1-p2p",
+    desc="r1 nrlsmf running without layered",
+    timeout=20,
+)
+step("r1", "sleep 1")
+back = count_gre_pkts(
+    step, "u0", "eth0",
+    f"src host {UNDERLAY['r1']} and dst host {UNDERLAY['r0']}",
+)
+got = count_overlay_mcast_pkts(step, "h1", OVERLAY_MCAST)
+test_step(back == 0, f"P2P GRE sent no copy back to r0 (got {back})")
+test_step(got > 0, f"h1 still receives the flow (got {got})")
+
+# The two tunnels do not meet, so each host hears only its pair:
+# itself and the other host, 8 pps.
+section("[P2P] Each pair sends and receives the same group")
+
+ends = host_endpoints(HOST_LANS)
+check_all_host_mcast(step, wait_step, ends[0:2], OVERLAY_MCAST, "r0-r1")
+check_all_host_mcast(step, wait_step, ends[2:4], OVERLAY_MCAST, "r2-r3")
 
 section("Cleanup")
 

@@ -103,6 +103,7 @@ class Smf
         // The address information includes a local address and _optional_ remote address
         // to help identify interfaces associated with tunnel address information
         // (i.e., local/remote endpoint addresses)
+        class Interface;  // defined below
         class InterfaceInfo : public ProtoTree::Item
         {
             public:
@@ -408,6 +409,25 @@ class Smf
                                    ProtoAddress& dest);
         bool FindOverlayForUnderlay(unsigned int ifaceIndex, const ProtoAddress& underlay,
                                     ProtoAddress& overlay);
+        bool FindUnderlayForOverlay(unsigned int ifaceIndex, const ProtoAddress& overlay,
+                                    ProtoAddress& underlay);
+        // Underlay address to use as the GRE destination for "relay" on a
+        // multipoint GRE device: a neighbor seen as an outer GRE source,
+        // a mapped or learned remote, or the underlay of a known overlay
+        // address. False when relay cannot be resolved (for example a
+        // flow source or an unknown overlay address): such an address is
+        // never used as a GRE destination.
+        bool ResolveTunnelUnderlay(Interface& iface, const ProtoAddress& relay,
+                                   ProtoAddress& underlay);
+#ifdef ELASTIC_MCAST
+        // True if an EM_ACK received on ackIface names this host as its
+        // upstream relay (an address on any local interface), or names no
+        // relay and this host relays the flow onto ackIface.
+        bool AckNamesThisHost(const ElasticAck& ack, Interface& ackIface);
+        // True if this host has the EM_ACK's flow and does not receive it
+        // on iface (so it may forward the flow onto iface).
+        bool RelaysFlowOnto(const ElasticAck& ack, Interface& iface);
+#endif // ELASTIC_MCAST
 
         unsigned int FindMappedIndexForRemote(const ProtoAddress& remote)
         {
@@ -505,6 +525,77 @@ class Smf
                 void ClearLearnedOverlays();
                 bool IsGRE() const
                     {return tunnel_local_addr.IsValid();}
+                // Kernel GRE or mGRE, including a device whose tunnel
+                // endpoints are not mapped yet. IsGRE() is true only after
+                // a tunnel local address is known.
+                void SetKernelGre(bool state)
+                    {kernel_gre = state;}
+                bool IsKernelGre() const
+                    {return kernel_gre;}
+                // Multipoint GRE (wildcard or multicast remote, or external
+                // collect_md), as the kernel reports the device. The "map"
+                // command overwrites the tunnel remote address kept here,
+                // so it cannot tell point-to-point from multipoint.
+                // On multipoint GRE the previous hop is the per-packet
+                // outer GRE source. The packet capture reports it as the
+                // link-layer source, except on external devices, which
+                // have no link-layer header; nrlsmf reads the outer
+                // source of those from a raw GRE socket.
+                void SetGreMultipoint(bool multipoint, bool groupRemote, bool external)
+                {
+                    gre_multipoint = multipoint;
+                    gre_group_remote = groupRemote;
+                    gre_external = external;
+                }
+                bool IsMultipointGre() const
+                    {return gre_multipoint;}
+                // What the kernel matches an inbound GRE packet against
+                // to deliver it to this device: the tunnel endpoints (0
+                // is a wildcard) and the input key, in network byte order.
+                void SetGreRxMatch(UINT32 local, UINT32 remote, bool hasKey, UINT32 key)
+                {
+                    gre_rx_known = true;
+                    gre_rx_local = local;
+                    gre_rx_remote = remote;
+                    gre_rx_has_key = hasKey;
+                    gre_rx_key = key;
+                }
+                // True when the kernel delivers a GRE packet with this
+                // outer source, destination and key to this device (the
+                // rule of the kernel's tunnel lookup). An external device
+                // gets only what no other device matches.
+                bool GreRxMatches(UINT32 src, UINT32 dst, bool hasKey, UINT32 key) const
+                {
+                    if (!gre_rx_known || gre_external)
+                        return false;
+                    if (gre_rx_has_key ? (!hasKey || (key != gre_rx_key)) : hasKey)
+                        return false;
+                    if (0xe0 == (*((const UINT8*)&gre_rx_remote) & 0xf0))
+                        return dst == gre_rx_remote;  // multicast group remote
+                    if ((0 != gre_rx_remote) && (src != gre_rx_remote))
+                        return false;
+                    return (0 == gre_rx_local) || (dst == gre_rx_local);
+                }
+                // External (collect_md) GRE device.
+                bool IsExternalGre() const
+                    {return gre_external;}
+                // Kernel GRE remote is a multicast group (one send reaches
+                // every neighbor).
+                bool HasGreGroupRemote() const
+                    {return gre_group_remote;}
+                // Point-to-point GRE: one unicast remote.
+                bool IsP2PGre() const
+                {
+                    if (kernel_gre)
+                        return !gre_multipoint;
+                    return IsGRE() && tunnel_remote_addr.IsValid() &&
+                           tunnel_remote_addr.IsUnicast();
+                }
+                // Underlay sources seen in the outer GRE header of packets
+                // received on this device. Only these (and mapped or learned
+                // remotes) are used as a unicast GRE destination for EM_ACK.
+                void NoteTunnelNeighbor(const ProtoAddress& underlay);
+                bool IsTunnelNeighbor(const ProtoAddress& underlay) const;
 
                 ProtoAddressList& AccessAddressList()
                     {return addr_list;}
@@ -553,10 +644,11 @@ class Smf
                     {return is_tunnel;}
 
                 // Set to "true" for interfaces that provide their
-                // own underlying layer of multicast flooding/distribution
-                // "Layered" interfaces do the following:
-                // 1) They do _not_ self-associate (i.e. no retransmit of received packets on same interface)
-                // 2) The outbound DPD table is checked before forwarding (i.e. seen packets are not retransmitted)
+                // own underlying layer of multicast flooding/distribution.
+                // A received packet is not retransmitted on a layered
+                // interface, including mGRE. A point-to-point tunnel is
+                // never retransmitted on. Multipoint GRE that is not
+                // layered is forwarded to the other peers, not the sender.
                 void SetLayered(bool state)
                     {is_layered = state;}
                 bool IsLayered() const
@@ -568,6 +660,13 @@ class Smf
                     {is_igmp_proxy = state;}
                 bool IsIgmpProxy() const
                     {return is_igmp_proxy;}
+
+                // Set to "true" to copy link-local multicast (224.0.0.0/24)
+                // this router sends on a GRE interface to each mapped peer.
+                void SetLinkLocalReplicate(bool state)
+                    {link_local_replicate = state;}
+                bool GetLinkLocalReplicate() const
+                    {return link_local_replicate;}
 
                 // These enable/disable reliable forwarding for the interface
                 void SetReliable(bool state)
@@ -782,6 +881,16 @@ class Smf
                 ProtoAddress                          tunnel_local_addr;  // valid when Smf::Interface is GRE endpoint
                 ProtoAddress                          tunnel_remote_addr;
                 bool                                  tunnel_learn_dynamic; // map <iface>,<local>,dynamic
+                bool                                  kernel_gre;    // IFACE_GRE even with no mapped endpoints
+                bool                                  gre_multipoint;   // kernel GRE device is multipoint
+                bool                                  gre_group_remote; // kernel GRE remote is a multicast group
+                bool                                  gre_external;     // kernel GRE device is external (collect_md)
+                bool                                  gre_rx_known;     // the gre_rx values below are set
+                bool                                  gre_rx_has_key;   // kernel GRE device has an input key
+                UINT32                                gre_rx_local;     // kernel GRE local, network order (0: any)
+                UINT32                                gre_rx_remote;    // kernel GRE remote, network order (0: any)
+                UINT32                                gre_rx_key;       // kernel GRE input key, network order
+                ProtoAddressList                      tunnel_neighbors; // outer GRE sources seen on receive
                 ProtoAddressList                      learned_overlays;  // overlay neigh dst -> underlay (userData)
                 ProtoAddress                          ip_addr;       // used as source addr for nrlsmf IPIP encapsulation
                 std::string                           if_name;
@@ -789,6 +898,7 @@ class Smf
                 bool                                  is_tunnel;     // _not_ GRE tunnel, but indicates nrlsmf IPIP encapsulation
                 bool                                  is_layered;
                 bool                                  is_igmp_proxy;
+                bool                                  link_local_replicate;
                 bool                                  is_reliable;
                 bool                                  use_etx;
                 UINT16                                ump_sequence;

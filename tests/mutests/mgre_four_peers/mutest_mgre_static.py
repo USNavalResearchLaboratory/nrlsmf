@@ -40,9 +40,25 @@ What this example covers
         2. Stop nrlsmf on sender r0 and restart it with
            `map gre1,<local>,dynamic` so the same dests are learned
            from kernel `ip neigh`. Receivers keep their explicit maps.
+           Entries that are not tunnel peers are not learned: the
+           multicast entries the kernel adds when r0 sends link-local
+           multicast on gre1 (each maps a group to itself), and a peer
+           entry mapped to r0's own underlay address. Restoring that
+           entry's real underlay address learns the peer again.
       `0.0.0.0` remains the kernel wildcard remote (not a send dest).
 * nrlsmf classic flooding (`cf`) on each router's host LAN plus gre1.
   Iperf is sourced on h0 and received on h1/h2/h3.
+
+GRE receive with nrlsmf running
+---------------------------------
+nrlsmf reads GRE with a raw socket to learn each packet's outer source.
+That must not change how the kernel receives the tunnel's own traffic:
+GRO on gre1 still has to run. To see that, r0 sends UDP to a second
+overlay address that it maps to r1, and a tc ingress action on r1's gre1
+rewrites that destination to r1's overlay address, fixing only the IP
+header checksum. The packet is delivered only if GRO verified its UDP
+checksum before tc changed the destination. This is checked before
+nrlsmf starts and while it runs.
 
 After the cf overlay-mcast passes, the same nrlsmf processes get
 runtime ``with-frr`` and ``elastic overlay`` (maps and grouping stay).
@@ -66,10 +82,15 @@ import time
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
+from all_host_mcast import check_all_host_mcast
+from all_host_mcast import host_endpoints
+from four_peer_hosts import HOST_LANS
 from four_peer_hosts import RECV_HOSTS
 from four_peer_hosts import ROUTER_HOST_IFACE
 from four_peer_hosts import SOURCE_HOST
+from four_peer_hosts import SOURCE_HOST_ADDR
 from four_peer_hosts import cleanup_iperf
+from four_peer_hosts import count_gre_pkts
 from four_peer_hosts import count_overlay_mcast_pkts
 from four_peer_hosts import enable_host_igmp
 from four_peer_hosts import restart_overlay_mcast_servers
@@ -83,8 +104,10 @@ from smf_cli import check_group_elastic
 from smf_cli import check_show_neighbors
 from smf_cli import check_show_tunnel
 from smf_cli import cli_cmd
+from smf_cli import show_json
 from smf_cli import wait_em_flow
 from smf_cli import wait_em_managed
+from smf_cli import wait_oif_status
 
 # Underlay LAN addressing (matches */etc.frr/frr.conf)
 ROUTERS = {
@@ -98,6 +121,84 @@ OVERLAY_MCAST = "239.0.0.1"
 # Dedicated name: kernel fallback gre0 (remote any) will steal inbound
 # GRE and the overlay subnet if we try to reuse it.
 GRE_DEV = "gre1"
+LOCAL_SCRIPT = script_dir() / "local_mcast.py"
+LINKLOCAL_MCAST = "224.0.0.2"
+# Not 5555: nrlsmf treats that port as elastic control.
+TEST_PORT = 6000
+
+
+UDP_SCRIPT = script_dir() / "udp_count.py"
+GRO_PROBE_SENT = 10
+# A second overlay address that r0 maps to r1. r1 rewrites it to its
+# own overlay address after GRO.
+GRO_PROBE_DST = "172.16.0.102"
+
+
+def check_gre_rx_gro(label):
+    """r0 sends UDP to GRO_PROBE_DST; r1 rewrites it after GRO and must get it."""
+    r1 = ROUTERS["r1"]
+    step(
+        "r0",
+        f"ip neigh replace {GRO_PROBE_DST} lladdr {r1['underlay']} "
+        f"nud permanent dev {GRE_DEV}",
+    )
+    step("r1", f"tc qdisc del dev {GRE_DEV} ingress 2>/dev/null || true")
+    step("r1", f"tc qdisc add dev {GRE_DEV} ingress")
+    step(
+        "r1",
+        f"tc filter add dev {GRE_DEV} parent ffff: protocol ip prio 1 "
+        f"u32 match ip dst {GRO_PROBE_DST}/32 "
+        f"action pedit ex munge ip dst set {r1['overlay']} pipe action csum iph",
+    )
+    step("r1", "rm -f gro-probe.log")
+    step(
+        "r1",
+        f"python3 {UDP_SCRIPT} recv {TEST_PORT} 4 > gro-probe.log 2>&1 &",
+    )
+    time.sleep(1)
+    step(
+        "r0",
+        f"python3 {UDP_SCRIPT} send {GRO_PROBE_DST} {TEST_PORT} {GRO_PROBE_SENT}",
+    )
+    ok, counts = wait_step(
+        "r1",
+        "cat gro-probe.log",
+        match=r"received=(\d+)",
+        desc=f"r1 receiver finished ({label})",
+        timeout=10,
+    )
+    got = int(counts[0]) if ok else 0
+    csum_errors = step("r1", "nstat -az UdpInCsumErrors | tail -n1")
+    test_step(
+        got >= GRO_PROBE_SENT - 2,
+        f"r1 gets UDP rewritten from {GRO_PROBE_DST} to {r1['overlay']} after GRO "
+        f"{label} ({got} of {GRO_PROBE_SENT}; {' '.join(str(csum_errors).split())})",
+        target="r1",
+    )
+    step("r1", f"tc qdisc del dev {GRE_DEV} ingress")
+    step("r0", f"ip neigh del {GRO_PROBE_DST} dev {GRE_DEV}")
+
+
+def learned_remotes(node, instance):
+    """Underlay remotes nrlsmf has for GRE_DEV (show tunnel)."""
+    rows = show_json(node, "show tunnel", instance) or []
+    return {
+        r.get("Remote")
+        for r in rows
+        if isinstance(r, dict) and r.get("Interface") == GRE_DEV
+        and r.get("Remote") not in (None, "-", "0.0.0.0")
+    }
+
+
+def wait_learned_remotes(node, instance, want, desc, timeout=15):
+    deadline = time.time() + timeout
+    have = set()
+    while time.time() < deadline:
+        have = learned_remotes(node, instance)
+        if have == want:
+            break
+        time.sleep(1)
+    test_step(have == want, f"{desc} (got {sorted(have)})", target=node)
 
 
 section("Disable offloads and wait for underlay addresses")
@@ -194,6 +295,10 @@ for src, scfg in ROUTERS.items():
             timeout=20,
         )
 
+section("GRE receive: GRO before nrlsmf")
+
+check_gre_rx_gro("before nrlsmf")
+
 section("Start nrlsmf classic flooding on mGRE")
 
 # Overlay mcast inject dests: one map per other router's underlay address.
@@ -248,12 +353,98 @@ for name, cfg in ROUTERS.items():
         want_c=True,
     )
 
+section("GRE receive: GRO while nrlsmf runs")
+
+check_gre_rx_gro("while nrlsmf runs")
+
 section("[Static] Overlay multicast: h0 -> SMF -> h1/h2/h3 (explicit map)")
 
 RECEIVERS = RECV_HOSTS
 start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
+
+section("[Static] Layered mGRE is not sent back out the arrival tunnel")
+
+# h0 is still sending. r1 received the flow on gre1. layered means r1
+# does not GRE it back toward r0, which is where u0's eth0 would see it.
+r0_ul = ROUTERS["r0"]["underlay"]
+r1_ul = ROUTERS["r1"]["underlay"]
+r2_ul = ROUTERS["r2"]["underlay"]
+back = count_gre_pkts(step, "u0", "eth0", f"dst host {r0_ul}")
+test_step(back == 0, f"layered mGRE sent no copy back to r0 (got {back})")
+
+section("[Static] Unlayered mGRE skips only the peer that sent the packet")
+
+step("r1", "pkill nrlsmf || true")
+wait_step(
+    "r1",
+    "pgrep -af nrlsmf || true",
+    match="",
+    desc="r1 nrlsmf stopped",
+    timeout=15,
+)
+r1_maps = " ".join(
+    f"map {GRE_DEV},{r1_ul},{ocfg['underlay']}"
+    for other, ocfg in ROUTERS.items()
+    if other != "r1"
+)
+step(
+    "r1",
+    "nrlsmf debug 4 "
+    "instance smf-r1 "
+    f"add overlay,cf,eth1,{GRE_DEV} "
+    f"{r1_maps} "
+    "&> nrlsmf-mgre-nlayer.log &",
+)
+wait_step(
+    "r1",
+    'pgrep -af "nrlsmf.*instance smf-r1"',
+    match="smf-r1",
+    desc="r1 nrlsmf running without layered",
+    timeout=20,
+)
+step("r1", "sleep 1")
+back = count_gre_pkts(
+    step, "u0", "eth0", f"src host {r1_ul} and dst host {r0_ul}",
+)
+onward = count_gre_pkts(
+    step, "u0", "eth2", f"src host {r1_ul} and dst host {r2_ul}",
+)
+test_step(back == 0, f"unlayered mGRE did not return the packet to r0 (got {back})")
+test_step(onward > 0, f"unlayered mGRE forwarded the packet to r2 (got {onward})")
+
+# Put the layered process back so the rest of this file is unchanged.
+step("r1", "pkill nrlsmf || true")
+wait_step(
+    "r1",
+    "pgrep -af nrlsmf || true",
+    match="",
+    desc="r1 nrlsmf stopped before restore",
+    timeout=15,
+)
+step(
+    "r1",
+    "nrlsmf debug 4 "
+    "instance smf-r1 "
+    f"add overlay,cf,eth1,{GRE_DEV} "
+    f"layered {GRE_DEV} "
+    f"{r1_maps} "
+    "&> nrlsmf-mgre.log &",
+)
+wait_step(
+    "r1",
+    'pgrep -af "nrlsmf.*instance smf-r1"',
+    match="smf-r1",
+    desc="r1 nrlsmf restored with layered",
+    timeout=20,
+)
+
+section("[Static] Every host sends and receives the same group (explicit map)")
+
+check_all_host_mcast(
+    step, wait_step, host_endpoints(HOST_LANS), OVERLAY_MCAST, "explicit map",
+)
 
 section("[Static] Overlay multicast: h0 -> SMF -> h1/h2/h3 (r0 map dynamic)")
 
@@ -308,9 +499,89 @@ check_show_neighbors(
     min_count=3,
 )
 
+section("[Static] map dynamic learns only tunnel peers")
+
+R0_PEERS = {p["underlay"] for p in peers_r0}
+
+# Sending link-local multicast on gre1 makes the kernel add a NOARP entry
+# that maps the group to itself.
+step(
+    "r0",
+    f"python3 {LOCAL_SCRIPT} send {GRE_DEV} {LINKLOCAL_MCAST} {TEST_PORT} 1",
+)
+wait_step(
+    "r0",
+    f"ip neigh show dev {GRE_DEV} nud all",
+    match=f"{LINKLOCAL_MCAST} lladdr {LINKLOCAL_MCAST}",
+    desc=f"r0 kernel has a multicast neighbor entry for {LINKLOCAL_MCAST}",
+    timeout=10,
+)
+wait_learned_remotes(
+    "r0", "smf-r0", R0_PEERS,
+    f"r0 does not learn the {LINKLOCAL_MCAST} entry as a peer",
+)
+
+# A peer entry mapped to the router's own underlay address is not a
+# usable tunnel destination.
+r1 = ROUTERS["r1"]
+step(
+    "r0",
+    f"ip neigh replace {r1['overlay']} lladdr {ROUTERS['r0']['underlay']} "
+    f"nud noarp dev {GRE_DEV}",
+)
+wait_learned_remotes(
+    "r0", "smf-r0", R0_PEERS - {r1["underlay"]},
+    f"r0 drops r1 when {r1['overlay']} maps to r0's own underlay address",
+)
+step(
+    "r0",
+    f"ip neigh replace {r1['overlay']} lladdr {r1['underlay']} "
+    f"nud permanent dev {GRE_DEV}",
+)
+wait_learned_remotes(
+    "r0", "smf-r0", R0_PEERS,
+    f"r0 learns r1 again when {r1['overlay']} maps to {r1['underlay']}",
+)
+
+# A peer stays learned while any of its overlay addresses still maps to
+# its underlay address.
+R1_EXTRA_OVERLAY = "172.16.0.202"
+step(
+    "r0",
+    f"ip neigh replace {R1_EXTRA_OVERLAY} lladdr {r1['underlay']} "
+    f"nud permanent dev {GRE_DEV}",
+)
+wait_learned_remotes(
+    "r0", "smf-r0", R0_PEERS,
+    f"r0 still has r1 once {R1_EXTRA_OVERLAY} also maps to {r1['underlay']}",
+)
+step("r0", f"ip neigh del {R1_EXTRA_OVERLAY} dev {GRE_DEV}")
+wait_step(
+    "r0",
+    f"ip neigh show {R1_EXTRA_OVERLAY} dev {GRE_DEV}",
+    match="^$",
+    desc=f"r0 kernel has no neighbor entry for {R1_EXTRA_OVERLAY}",
+    timeout=10,
+)
+# The removal is a netlink event; give nrlsmf time to handle it before
+# checking that r1 is still there.
+time.sleep(2)
+wait_learned_remotes(
+    "r0", "smf-r0", R0_PEERS,
+    f"r0 keeps r1 after {R1_EXTRA_OVERLAY} goes while {r1['overlay']} still maps to it",
+)
+
 start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 wait_overlay_mcast_receivers(wait_step, RECEIVERS)
+
+section("[Static] Every host sends and receives the same group (map dynamic)")
+
+check_all_host_mcast(
+    step, wait_step, host_endpoints(HOST_LANS), OVERLAY_MCAST, "map dynamic",
+)
+start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
+start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
 
 KEEP_RECV = ("h1",)
 IDLE_RECV = ("h2", "h3")
@@ -340,11 +611,35 @@ for name in ROUTERS:
         ifaces=(ROUTER_HOST_IFACE, GRE_DEV),
     )
 
+section("[Static] Sender only: outbound stays Limit")
+
+# Drop receiver joins. h0's client keeps sending, so the flow stays
+# in the table and every outbound iface is L.
+for name in list(RECEIVERS) + [SOURCE_HOST]:
+    step(name, "pkill -f '[i]perf -u -T 4 -i 1 -s' || true")
+wait_oif_status(
+    "r0", "smf-r0", OVERLAY_MCAST, GRE_DEV, "LIMIT",
+    src=SOURCE_HOST_ADDR, timeout=40,
+)
+
+section("[Static] Receivers move outbound to Forward")
+
+start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
+start_overlay_mcast_servers(step, (SOURCE_HOST,), OVERLAY_MCAST)
+wait_oif_status(
+    "r0", "smf-r0", OVERLAY_MCAST, GRE_DEV, "FORWARD",
+    src=SOURCE_HOST_ADDR, timeout=40,
+)
+wait_oif_status(
+    "r1", "smf-r1", OVERLAY_MCAST, ROUTER_HOST_IFACE, "FORWARD",
+    src=SOURCE_HOST_ADDR, timeout=40,
+)
+
 section("[Static] EM ack/forwarding state")
 
 # r1 has a local IGMP member (h1): it must ACK upstream so r0 FORWARDs
-# on gre1. Default FwdStatus is usually LIMIT; oif is the per-iface
-# token-bucket status after EM_ACK (show groups details).
+# on gre1. The flow default is usually LIMIT; oif FwdStatus is the
+# per-iface token-bucket status after EM_ACK (show groups details).
 wait_em_flow("r1", "smf-r1", OVERLAY_MCAST, ack="yes", status="ACTIVE", timeout=20)
 wait_em_flow("r0", "smf-r0", OVERLAY_MCAST, ack="yes", timeout=20)
 wait_em_managed("r1", "smf-r1", ROUTER_HOST_IFACE, OVERLAY_MCAST, timeout=20)
