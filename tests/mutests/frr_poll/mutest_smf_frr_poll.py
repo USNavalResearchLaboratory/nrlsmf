@@ -15,6 +15,8 @@ started with-frr. The test checks:
 - eth0 stays a relay member while it has IGMP; a separate host LAN
   still gets push and rpush
 - an operator remove of that IGMP interface is undone on a later poll
+- a host LAN group is reapplied after the LAN is removed and added
+  back, and is cleared from the controller when IGMP is turned off
 - VRF red is learned from zebra, and eth1 leaving red is learned too
 """
 
@@ -309,6 +311,70 @@ wait_until(
     f"{NODE} {ETH0} is back and managed",
     eth0_managed_again,
     timeout=20,
+)
+
+section("IGMP groups survive a host LAN re-add and clear when IGMP is off")
+
+# Each IGMP group change is sent to SMF once. A join must come back on
+# a host LAN SMF dropped and added again, and a leave must clear the
+# controller entry even though IGMP-off removes the interface first.
+GROUP2 = "239.1.2.4"
+step(
+    NODE,
+    "python3 -c 'import socket,struct,time; "
+    "s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+    "mreq=struct.pack(\"4s4s\", socket.inet_aton(\"%s\"), socket.inet_aton(\"10.9.0.1\")); "
+    "s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq); "
+    "time.sleep(180)' >/tmp/igmp-join2.log 2>&1 & echo $! > /tmp/igmp-join2.pid" % GROUP2,
+)
+wait_em_managed(NODE, INST, HOST, GROUP2, timeout=30)
+
+expect_ok(NODE, f"remove {HOST}", INST)
+
+
+def host_managed_again():
+    row = iface_row(show_rows("show interface"), HOST)
+    return row is not None and row.get("Managed") is True
+
+
+wait_until(f"{NODE} {HOST} is back and managed", host_managed_again, timeout=20)
+# No new join is sent; PIM still has the group, so SMF must reapply it.
+wait_em_managed(NODE, INST, HOST, GROUP2, timeout=15)
+
+
+def host_membership_managed():
+    rows = show_rows("show groups memberships")
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if (isinstance(row, dict) and row.get("Interface") == HOST
+                and row.get("MCastAddr") == GROUP2
+                and "MANAGED" in (row.get("Flags") or [])):
+            return True
+    return False
+
+
+wait_until(
+    f"{NODE} controller has {GROUP2} managed on {HOST}",
+    lambda: host_membership_managed() is True,
+    timeout=10,
+)
+
+step(NODE, "if [ -s /tmp/igmp-join2.pid ]; then kill -9 $(cat /tmp/igmp-join2.pid) || true; fi")
+step(
+    NODE,
+    "vtysh -c 'configure terminal' "
+    f"-c 'interface {HOST}' -c 'no ip igmp' -c 'end'",
+)
+wait_until(
+    f"{NODE} {HOST} leaves SMF once IGMP is off",
+    lambda: iface_row(show_rows("show interface"), HOST) is None,
+    timeout=20,
+)
+wait_until(
+    f"{NODE} controller dropped {GROUP2} on {HOST}",
+    lambda: host_membership_managed() is False,
+    timeout=15,
 )
 
 section("eth1 leaving VRF red is learned")
