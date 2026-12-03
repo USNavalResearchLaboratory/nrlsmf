@@ -8817,13 +8817,17 @@ void SmfApp::OnPktOutput(ProtoChannel&              theChannel,
                     trafficClass = ip4Pkt.GetTOS();
                     if (elasticMulticast && (ProtoPktIP::IGMP == ip4Pkt.GetProtocol()))
                     {
-                        // This is an outbound IGMP message, so intercept it
+                        // This is an outbound IGMP message, so intercept it.
+                        // An igmp-proxy interface emits this report itself
+                        // (autojoin) to pull the group in. That report is not
+                        // a local receiver, so it must not create a membership.
                         ProtoAddress srcAddr;
                         ip4Pkt.GetSrcAddr(srcAddr);
                         ProtoPktIGMP igmpMsg(ip4Pkt.AccessPayload(), ip4Pkt.GetPayloadLength());
                         if (igmpMsg.InitFromBuffer(ip4Pkt.GetPayloadLength()))
                         {
-                            mcast_controller.HandleIGMP(igmpMsg, srcAddr, iface->GetIndex(), false);
+                            if (!iface->IsIgmpProxy())
+                                mcast_controller.HandleIGMP(igmpMsg, srcAddr, iface->GetIndex(), false);
                             InterfaceMechanism* mech = static_cast<InterfaceMechanism*>(iface->GetExtension());
                             if (mech->BlockIGMP())
                             {

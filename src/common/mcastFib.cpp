@@ -3094,8 +3094,8 @@ void ElasticMulticastController::RemoveManagedFlow(const ProtoFlow::Description&
 //  In the future, full router IGMP queries, timeouts, etc will be supported)
 void ElasticMulticastController::HandleIGMP(ProtoPktIGMP& igmpMsg, const ProtoAddress& srcIp, unsigned int ifaceIndex, bool inbound)
 {
-    // TBD - implement code to handle inbound IGMP (will need to act as IGMP router issuing queries and managing
-    //       membership state
+    // Membership on an ip igmp interface comes from FRR, not from SMF
+    // parsing reports. Inbound reports are ignored here.
     if (inbound) return;  // only pay attention to outbound (locally generated) IGMP messages for an interface
     switch (igmpMsg.GetType())
     {
