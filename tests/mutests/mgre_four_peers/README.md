@@ -11,6 +11,9 @@ underlay router (u0).
        h3 -- r3 -- lan3 --/
 ```
 
+`r0`..`r3` also share one more Ethernet LAN, `side` (their `eth2`). Only
+`mutest_mgre_second_path.py` addresses it; the other tests leave it unused.
+
 `h0`..`h3` are application hosts off `r0`..`r3` (iperf source/receivers; not GRE/SMF nodes).
 Each SMF router CFs its host LAN (`eth1`) plus its GRE iface so nrlsmf is
 both the first hop onto the overlay and the last hop off it. Overlay GRE
@@ -42,6 +45,7 @@ still one of the operator's own four routers, just doing double duty.
 | `mutest_mgre_mcast.py` | Multipoint GRE, multicast underlay remote | Nothing — underlay multicast fan-out delivers to every peer from one transmission |
 | `mutest_mgre_elastic_ack.py` | Multipoint GRE, static NBMA, `elastic` with two relays | Each elastic acknowledgement must be encapsulated to the flow's relay (the outer GRE source of the data), never the flow source. Checked on the wire at u0 and in `show groups details`, normally, with no previous hop at all (the capture reporting the inner source, `NRLSMF_TEST_CAPTURE_INNER_SRC=1`), and with GRE protected by IPsec (ESP transport mode) |
 | `mutest_mgre_linklocal_replicate.py` | Multipoint GRE, static NBMA, OSPF (broadcast network) on `gre1` | Kernel `ip neigh` for overlay unicast. OSPF hellos to 224.0.0.5 get the group as outer destination, which no remote-any device decapsulates, so no adjacency forms without nrlsmf or with nrlsmf alone (`linkLocalReplicate` is off by default). With `linkLocalReplicate on`, nrlsmf copies the router's own link-local multicast to each mapped peer as unicast-outer GRE; all four routers then reach Full or 2-Way and learn OSPF routes over `gre1`. ospfd runs with `no proactive-arp`: on Linux 5.16 and later its neighbor probe clears the static NBMA entries |
+| `mutest_mgre_second_path.py` | Multipoint GRE, static NBMA, plus the shared `side` LAN (`eth2`) as a second path | Kernel `ip neigh`; nrlsmf `map <gre>,<local>,dynamic`. Both paths are layered and in one `elastic` group with `with-frr`, and the side LAN is an `igmpProxy` interface. With both paths up, a router that gets the side LAN copy first forwards it into `gre1` to every peer, the sender's router included; elastic keeps that copy back to about 1 pps per peer. With the side LAN down on every router nothing may come back over `gre1` and every host still gets the full rate; once it is back up, nrlsmf forwards on it again |
 | `mutest_gre_external.py` | "External" (metadata) GRE | Per-destination lwtunnel routes for overlay unicast; nrlsmf overlay-multicast inject uses explicit `map <gre>,<local>,<peer>` (`dynamic` does not apply — no `ip neigh`). Skipped on Linux < 5.0. |
 
 Each file's docstring explains its mode in detail, including how it
@@ -74,4 +78,5 @@ sudo mutest mgre_four_peers/mutest_mgre_mcast.py
 sudo mutest mgre_four_peers/mutest_gre_external.py
 sudo mutest mgre_four_peers/mutest_mgre_elastic_ack.py
 sudo mutest mgre_four_peers/mutest_mgre_linklocal_replicate.py
+sudo mutest mgre_four_peers/mutest_mgre_second_path.py
 ```
