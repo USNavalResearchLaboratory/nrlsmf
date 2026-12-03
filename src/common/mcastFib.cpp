@@ -3052,7 +3052,7 @@ bool ElasticMulticastController::RemoveManagedMembership(const ProtoFlow::Descri
                 int rc = system(cmd.c_str());
                 if ((0 != rc) && ( 2 != rc) && (512 != rc)) {
                     PLOG(PL_ERROR, "ElasticMulticastController::RemoveManagedMembership() error(%i): can't remove igmp proxy for group %s on interface %s\ncmd=%s\n",
-                        rc, groupAddr.GetHostString(),  ifaceName), cmd.c_str();
+                        rc, groupAddr.GetHostString(), ifaceName, cmd.c_str());
                 }
             }
         }
@@ -3094,8 +3094,8 @@ void ElasticMulticastController::RemoveManagedFlow(const ProtoFlow::Description&
 //  In the future, full router IGMP queries, timeouts, etc will be supported)
 void ElasticMulticastController::HandleIGMP(ProtoPktIGMP& igmpMsg, const ProtoAddress& srcIp, unsigned int ifaceIndex, bool inbound)
 {
-    // TBD - implement code to handle inbound IGMP (will need to act as IGMP router issuing queries and managing
-    //       membership state
+    // Membership on an ip igmp interface comes from FRR, not from SMF
+    // parsing reports. Inbound reports are ignored here.
     if (inbound) return;  // only pay attention to outbound (locally generated) IGMP messages for an interface
     switch (igmpMsg.GetType())
     {

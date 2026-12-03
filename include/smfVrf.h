@@ -103,6 +103,8 @@ class SmfVRFList : public ProtoIndexedQueueTemplate<SmfVRF>
 
         SmfVRF *AddVRF(const char *vrf_name, UINT32 vrf_id, int table_id);
         void DeleteVRF(SmfVRF &vrf);
+        // Change an existing VRF's id and table. True if either changed.
+        bool UpdateIds(SmfVRF& vrf, UINT32 vrf_id, int table_id);
         void DumpVRFs();
         SmfVRF *GetVRFByName(const char *vrf_name);
         void EnableFRRUpdates(bool enable);
@@ -125,13 +127,14 @@ class SmfVRFList : public ProtoIndexedQueueTemplate<SmfVRF>
             UINT32 id;
             int table_id;
             bool ifaces_valid;
+            bool deleted;  // zebra no longer lists this VRF
             std::unordered_set<std::string> ifaces;
+            VrfUpdate() : id(0), table_id(-1), ifaces_valid(false), deleted(false) {}
         };
         struct VrfSnap
         {
-            // id and table_id are stored so a new VRF can be created
-            // with them. AddVRF ignores an existing name, so a later
-            // change of id or table is not re-applied.
+            // id and table_id are compared with the next read so a VRF
+            // recreated under the same name gets its new values.
             UINT32 id;
             int table_id;
             bool have_ifaces;
