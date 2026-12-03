@@ -463,7 +463,9 @@ int SmfVRFList::Collect()
             std::unordered_map<std::string, std::unordered_set<std::string>>::iterator got = applied.find(it->first);
             notApplied = (got == applied.end() || got->second != it->second.ifaces);
         }
-        if (!isNew && !ifacesChanged && !notApplied)
+        bool idsChanged = !isNew &&
+            (prev->second.id != it->second.id || prev->second.table_id != it->second.table_id);
+        if (!isNew && !ifacesChanged && !notApplied && !idsChanged)
             continue;
 
         VrfUpdate update;
@@ -476,7 +478,29 @@ int SmfVRFList::Collect()
         delta.push_back(update);
 
         if (isNew || it->second.have_ifaces)
+        {
             last_snapshot[it->first] = it->second;
+        }
+        else if (idsChanged)
+        {
+            prev->second.id = it->second.id;
+            prev->second.table_id = it->second.table_id;
+        }
+    }
+    // A VRF learned from zebra that zebra no longer lists was deleted.
+    // VRFs only made with the vrf command are never in last_snapshot.
+    for (std::unordered_map<std::string, VrfSnap>::iterator it = last_snapshot.begin(); it != last_snapshot.end();)
+    {
+        if (now.find(it->first) != now.end())
+        {
+            ++it;
+            continue;
+        }
+        VrfUpdate update;
+        update.name = it->first;
+        update.deleted = true;
+        delta.push_back(update);
+        it = last_snapshot.erase(it);
     }
     if (delta.empty())
         return 0;
@@ -505,10 +529,25 @@ void SmfVRFList::ApplyPending()
     bool dirty = false;
     for (std::vector<VrfUpdate>::const_iterator it = batch.begin(); it != batch.end(); ++it)
     {
-        AddVRF(it->name.c_str(), it->id, it->table_id);
+        SmfVRF* vrf = GetVRFByName(it->name.c_str());
+        if (it->deleted)
+        {
+            if ((NULL != vrf) && (0 != strcmp(VRF_DEFAULT_NAME, it->name.c_str())))
+            {
+                PLOG(PL_INFO, "SmfVRFList::ApplyPending() VRF %s was deleted\n", it->name.c_str());
+                DeleteVRF(*vrf);
+                dirty = true;
+            }
+            std::lock_guard<std::mutex> lock(pending_mu);
+            applied_ifaces.erase(it->name);
+            continue;
+        }
+        if (NULL == vrf)
+            vrf = AddVRF(it->name.c_str(), it->id, it->table_id);
+        else if (UpdateIds(*vrf, it->id, it->table_id))
+            dirty = true;
         if (!it->ifaces_valid)
             continue;
-        SmfVRF* vrf = GetVRFByName(it->name.c_str());
         if (NULL == vrf)
             continue;
         if (it->ifaces != vrf->GetIfaceList())
@@ -572,7 +611,49 @@ void SmfVRFList::DumpVRFs()
 
 void SmfVRFList::DeleteVRF(SmfVRF &vrf)
 {
+    Remove(vrf);
+    delete &vrf;
+}
 
+bool SmfVRFList::UpdateIds(SmfVRF& vrf, UINT32 vrf_id, int table_id)
+{
+    bool changed = false;
+    // The default VRF id is fixed, and AddVRF gives any other VRF an
+    // automatic id in place of 0 or unknown. Keep that id.
+    if ((0 != strcmp(VRF_DEFAULT_NAME, vrf.GetName())) &&
+        (VRF_UKKNOWN != vrf_id) && (VRF_DEFAULT != vrf_id) &&
+        (vrf.GetID() != vrf_id))
+    {
+        // The list is keyed by id, so take the VRF out to change it.
+        SmfVRF* other = FindVRF(vrf_id);
+        if (NULL != other)
+        {
+            PLOG(PL_WARN, "SmfVRFList::UpdateIds() VRF %s cannot take id %u, VRF %s has it\n",
+                 vrf.GetName(), vrf_id, other->GetName());
+        }
+        else
+        {
+            UINT32 old_id = vrf.GetID();
+            Remove(vrf);
+            vrf.SetID(vrf_id);
+            if (Insert(vrf))
+            {
+                changed = true;
+            }
+            else
+            {
+                PLOG(PL_ERROR, "SmfVRFList::UpdateIds() VRF %s cannot take id %u\n", vrf.GetName(), vrf_id);
+                vrf.SetID(old_id);
+                Insert(vrf);
+            }
+        }
+    }
+    if ((-1 != table_id) && ((UINT32)table_id != vrf.GetTableID()))
+    {
+        vrf.SetTableID(table_id);
+        changed = true;
+    }
+    return changed;
 }
 
 SmfVRFPolicies::SmfVRFPolicies() :
