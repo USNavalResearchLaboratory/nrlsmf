@@ -18,6 +18,7 @@ started with-frr. The test checks:
 - a host LAN group is reapplied after the LAN is removed and added
   back, and is cleared from the controller when IGMP is turned off
 - VRF red is learned from zebra, and eth1 leaving red is learned too
+- VRF red recreated with a new table, and then deleted, is learned
 """
 
 import json
@@ -404,3 +405,66 @@ def red_without_eth1():
 
 
 wait_until(f"{NODE} VRF red no longer includes {ETH1}", red_without_eth1, timeout=25)
+
+
+def vrf_dumps_since(offset):
+    """Each VRF table dump in the log after offset, as {name: line}."""
+    new = step(NODE, f"tail -c +{int(offset) + 1} nrlsmf.log || true")
+    dumps = []
+    current = None
+    for line in (new or "").splitlines():
+        if "VRF table" in line:
+            current = {}
+            dumps.append(current)
+            continue
+        if current is not None and "vrf name =" in line:
+            current[line.split("vrf name =")[1].split()[0]] = line
+    return dumps
+
+
+def log_size():
+    return "".join(ch for ch in step(NODE, "wc -c < nrlsmf.log") if ch.isdigit())
+
+
+section("VRF red recreated with a new table is learned")
+
+log_end = log_size()
+step(
+    NODE,
+    "ip link del red && ip link add red type vrf table 20 && ip link set red up",
+)
+wait_step(
+    NODE,
+    "vtysh -c 'show vrf'",
+    match="table 20",
+    desc=f"{NODE} zebra has VRF red with table 20",
+    timeout=20,
+)
+
+
+def red_has_table_20():
+    dumps = [d for d in vrf_dumps_since(log_end) if "red" in d]
+    return bool(dumps) and "table =20" in dumps[-1]["red"]
+
+
+wait_until(f"{NODE} nrlsmf has VRF red with table 20", red_has_table_20, timeout=25)
+
+section("Deleted VRF red is dropped")
+
+log_end = log_size()
+step(NODE, "ip link del red")
+wait_step(
+    NODE,
+    "vtysh -c 'show vrf' | grep -c red || true",
+    match="0",
+    desc=f"{NODE} zebra no longer has VRF red",
+    timeout=20,
+)
+
+
+def red_dropped():
+    dumps = vrf_dumps_since(log_end)
+    return bool(dumps) and "red" not in dumps[-1]
+
+
+wait_until(f"{NODE} nrlsmf dropped VRF red", red_dropped, timeout=25)
