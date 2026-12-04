@@ -576,6 +576,16 @@ class Smf
                         return false;
                     return (0 == gre_rx_local) || (dst == gre_rx_local);
                 }
+                // The kernel GRE remote as nrlsmf read it when it found
+                // the device (0.0.0.0 on a wildcard device). False if it
+                // could not read it.
+                bool GetGreRxRemote(ProtoAddress& addr) const
+                {
+                    if (!gre_rx_known)
+                        return false;
+                    addr.SetRawHostAddress(ProtoAddress::IPv4, (const char*)&gre_rx_remote, 4);
+                    return true;
+                }
                 // External (collect_md) GRE device.
                 bool IsExternalGre() const
                     {return gre_external;}
