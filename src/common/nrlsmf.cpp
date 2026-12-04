@@ -611,6 +611,7 @@ class SmfApp : public ProtoApp
         void ReplyInterfaces(bool json);
         void ReplyTunnel(bool json);
         void ReplyTunnelNeighbors(bool json);
+        void ReplyTunnelConfig(bool json);
 #ifdef ELASTIC_MCAST
         void ReplyGroups(bool json, bool brief, bool details = false);
         void ReplyGroupMemberships(bool json);
@@ -1906,6 +1907,7 @@ static const struct ShowTopicSpec
     { "interface",   "grouping",   "SMF interface groups",               true, false, false, false },
     { "tunnel",      NULL,         "tunnel endpoint mappings",           true, false, false, false },
     { "tunnel",      "neighbors",  "GRE/mGRE neighbors",                 true, false, false, false },
+    { "tunnel",      "config",     "GRE/mGRE mode, inject remotes, ujoin groups", true, false, false, false },
     { "groups",      NULL,           "elastic multicast flows",            true, true,  true,  true  },
     { "groups",      "memberships",  "EM memberships and downstream relays", true, false, false, true },
     { "igmp",        "groups",       "IGMP last-hop groups (with-frr)",    true, false, false, true },
@@ -2071,6 +2073,7 @@ static void FormatShowHelp(std::ostringstream& ss)
        << "  nrlsmf --cli -c \"show interface grouping json\"\n"
        << "  nrlsmf --cli -c \"show tunnel\"\n"
        << "  nrlsmf --cli -c \"show tunnel neighbors\"\n"
+       << "  nrlsmf --cli -c \"show tunnel config\"\n"
        << "  nrlsmf --cli -c \"show groups brief\"\n"
        << "  nrlsmf --cli -c \"show groups brief json\"\n"
        << "  nrlsmf --cli -c \"show groups details json\"\n"
@@ -7753,6 +7756,226 @@ void SmfApp::ReplyTunnel(bool json)
     ControlReply(ss.str());
 }
 
+// One GRE device as "show tunnel config" reports it. The mode says how
+// overlay multicast leaves the device:
+//   p2p        point-to-point GRE, one unicast kernel remote
+//   external   external (collect_md) GRE, remotes come from "map"
+//   multicast  the kernel remote is a multicast group: one send reaches
+//              every peer that joined the group
+//   static     wildcard remote, one copy per mapped unicast peer
+//   dynamic    wildcard remote, peers learned from kernel ip neigh
+//   group      wildcard remote, one copy to a mapped multicast group
+//   mixed      wildcard remote, a mapped group plus unicast peers
+//   unmapped   wildcard remote and nothing to send overlay multicast to
+struct TunnelConfigRow
+{
+    std::string      name;
+    const char*      mode;
+    ProtoAddress     local;
+    ProtoAddress     remote;   // kernel remote (0.0.0.0 on a wildcard device)
+    ProtoAddressList inject;   // where nrlsmf sends overlay multicast
+    unsigned int     learned;  // peers learned from kernel ip neigh
+    bool             dynamic;  // map <iface>,<local>,dynamic
+    bool             layered;
+};
+
+static const char* TunnelConfigMode(bool external, const ProtoAddress& kernelRemote,
+                                    bool hasGroup, bool hasPeer, bool dynamic)
+{
+    if (external)
+        return "external";
+    if (kernelRemote.IsValid() && kernelRemote.IsMulticast())
+        return "multicast";
+    if (!TunnelAddrUnspecified(kernelRemote))
+        return "p2p";
+    if (hasGroup && (hasPeer || dynamic))
+        return "mixed";
+    if (hasGroup)
+        return "group";
+    if (dynamic)
+        return "dynamic";
+    if (hasPeer)
+        return "static";
+    return "unmapped";
+}
+
+static std::string AddrListString(ProtoAddressList& list, const char* sep)
+{
+    std::string out;
+    ProtoAddressList::Iterator it(list);
+    ProtoAddress addr;
+    while (it.GetNextAddress(addr))
+    {
+        if (!out.empty())
+            out += sep;
+        out += addr.GetHostString();
+    }
+    return out;
+}
+
+void SmfApp::ReplyTunnelConfig(bool json)
+{
+    std::vector<TunnelConfigRow*> rows;
+    Smf::InterfaceList::Iterator iterator(smf.AccessInterfaceList());
+    Smf::Interface* iface;
+    while (NULL != (iface = iterator.GetNextInterface()))
+    {
+        if (!iface->IsKernelGre() && !iface->IsGRE())
+            continue;
+        TunnelConfigRow* row = new TunnelConfigRow;
+        row->name = iface->GetNameStr();
+        row->learned = 0;
+        row->dynamic = iface->GetTunnelLearnDynamic();
+        row->layered = iface->IsLayered();
+        bool external = iface->IsExternalGre();
+        ProtoAddress kernelLocal;
+        if (iface->IsKernelGre())
+        {
+            // GetInterfaceType() clears the flag before its netlink read,
+            // so keep what nrlsmf already knows if that read fails.
+            bool kernelExternal = false;
+            ProtoNet::GetInterfaceType(iface->GetIndex(), &kernelLocal, &row->remote, &kernelExternal);
+            external = external || kernelExternal;
+        }
+        row->local = iface->GetTunnelLocalAddress();
+        if (!row->local.IsValid())
+            row->local = kernelLocal;
+        bool hasGroup = false;
+        bool hasPeer = false;
+        Smf::InterfaceInfoTable::Iterator it(smf.AccessInterfaceInfoTable());
+        Smf::InterfaceInfo* info;
+        while (NULL != (info = it.GetNextItem()))
+        {
+            if ((info->GetIndex() != iface->GetIndex()) || !IsTunnelEndpointInfo(*info))
+                continue;
+            if (info->IsLearned())
+                row->learned++;
+            const ProtoAddress& remote = info->GetRemoteAddress();
+            if (!remote.IsValid() || TunnelAddrUnspecified(remote))
+                continue;
+            if (info->IsMapped() || info->IsLearned())
+            {
+                if (remote.IsMulticast())
+                    hasGroup = true;
+                else
+                    hasPeer = true;
+            }
+        }
+        // The same list SendGrePayload() uses; with none, the device's
+        // own remote gets the one copy.
+        smf.GetTunnelUnicastRemotes(iface->GetIndex(), row->inject);
+        if (row->inject.IsEmpty() && !TunnelAddrUnspecified(row->remote))
+            row->inject.Insert(row->remote);
+        row->mode = TunnelConfigMode(external, row->remote, hasGroup, hasPeer, row->dynamic);
+        rows.push_back(row);
+    }
+
+    std::ostringstream ss;
+    char localStr[64];
+    char remoteStr[64];
+    char ifaceName[Smf::IF_NAME_MAX + 1];
+    if (json)
+    {
+        ss << "{\"Tunnels\":[";
+        for (size_t i = 0; i < rows.size(); i++)
+        {
+            TunnelConfigRow* row = rows[i];
+            FormatAddrOrDash(row->local, localStr, sizeof(localStr));
+            if (row->remote.IsValid())
+                row->remote.GetHostString(remoteStr, sizeof(remoteStr));
+            else
+                strncpy(remoteStr, "-", sizeof(remoteStr));
+            ss << (i ? "," : "") << "{";
+            ss << "\"Interface\":\"" << row->name << "\",";
+            ss << "\"Mode\":\"" << row->mode << "\",";
+            ss << "\"Local\":\"" << localStr << "\",";
+            ss << "\"Remote\":\"" << remoteStr << "\",";
+            ss << "\"Inject\":[";
+            ProtoAddressList::Iterator it(row->inject);
+            ProtoAddress addr;
+            bool comma = false;
+            while (it.GetNextAddress(addr))
+            {
+                ss << (comma ? "," : "") << "\"" << addr.GetHostString() << "\"";
+                comma = true;
+            }
+            ss << "],";
+            ss << "\"Dynamic\":" << (row->dynamic ? "true" : "false") << ",";
+            ss << "\"Learned\":" << row->learned << ",";
+            ss << "\"Layered\":" << (row->layered ? "true" : "false");
+            ss << "}";
+        }
+        ss << "],\"UnderlayGroups\":[";
+        ProtoAddressList::Iterator git(underlay_join_groups);
+        ProtoAddress group;
+        bool comma = false;
+        while (git.GetNextAddress(group))
+        {
+            unsigned int ifIndex = (unsigned int)(uintptr_t)underlay_join_groups.GetUserData(group);
+            ifaceName[0] = '\0';
+            ProtoNet::GetInterfaceName(ifIndex, ifaceName, Smf::IF_NAME_MAX);
+            ss << (comma ? "," : "") << "{";
+            ss << "\"Group\":\"" << group.GetHostString() << "\",";
+            ss << "\"Interface\":\"" << ifaceName << "\",";
+            ss << "\"GreDemux\":" << (underlay_gre_groups.Contains(group) ? "true" : "false");
+            ss << "}";
+            comma = true;
+        }
+        ss << "]}\n";
+    }
+    else
+    {
+        ss << "Mode: how overlay multicast leaves the device (p2p, external, multicast,\n";
+        ss << "static, dynamic, group, mixed, unmapped). Remote is the kernel remote.\n";
+        ss << "Inject lists every underlay destination nrlsmf sends it to.\n";
+        ss << "Flags: D = Dynamic (learns peers from ip neigh), L = Layered\n\n";
+        ss << "Interface        Mode      Local            Remote           Flags Inject\n";
+        ss << "---------------- --------- ---------------- ---------------- ----- ------\n";
+        for (size_t i = 0; i < rows.size(); i++)
+        {
+            TunnelConfigRow* row = rows[i];
+            FormatAddrOrDash(row->local, localStr, sizeof(localStr));
+            if (row->remote.IsValid())
+                row->remote.GetHostString(remoteStr, sizeof(remoteStr));
+            else
+                strncpy(remoteStr, "-", sizeof(remoteStr));
+            std::string flags;
+            if (row->dynamic) flags += "D";
+            if (row->layered) flags += "L";
+            std::string inject = AddrListString(row->inject, ",");
+            if (row->learned > 0)
+            {
+                std::ostringstream note;
+                note << " (" << row->learned << " learned)";
+                inject += note.str();
+            }
+            ss << std::left << std::setw(16) << row->name << " ";
+            ss << std::setw(9) << row->mode << " ";
+            ss << std::setw(16) << localStr << " ";
+            ss << std::setw(16) << remoteStr << " ";
+            ss << std::setw(5) << flags << " ";
+            ss << (inject.empty() ? "-" : inject) << "\n";
+        }
+        ss << "\nUnderlay groups (ujoin)\n\n";
+        ss << "Group            Interface        GRE demux\n";
+        ss << "---------------- ---------------- ---------\n";
+        ProtoAddressList::Iterator git(underlay_join_groups);
+        ProtoAddress group;
+        while (git.GetNextAddress(group))
+        {
+            unsigned int ifIndex = (unsigned int)(uintptr_t)underlay_join_groups.GetUserData(group);
+            ifaceName[0] = '\0';
+            ProtoNet::GetInterfaceName(ifIndex, ifaceName, Smf::IF_NAME_MAX);
+            ss << std::left << std::setw(16) << group.GetHostString() << " ";
+            ss << std::setw(16) << ifaceName << " ";
+            ss << (underlay_gre_groups.Contains(group) ? "yes" : "no") << "\n";
+        }
+    }
+    for (size_t i = 0; i < rows.size(); i++)
+        delete rows[i];
+    ControlReply(ss.str());
+}  // end SmfApp::ReplyTunnelConfig()
+
 struct TunnelNeighRow
 {
     unsigned int   ifIndex;
@@ -8046,6 +8269,8 @@ void SmfApp::OnShowCommand(const char* arg)
         ReplyInterfaces(json);
     else if ((0 == strcmp(topic, "tunnel")) && (NULL != sub) && (0 == strcmp(sub, "neighbors")))
         ReplyTunnelNeighbors(json);
+    else if ((0 == strcmp(topic, "tunnel")) && (NULL != sub) && (0 == strcmp(sub, "config")))
+        ReplyTunnelConfig(json);
     else if (0 == strcmp(topic, "tunnel"))
         ReplyTunnel(json);
     else if ((0 == strcmp(topic, "groups")) && (NULL != sub) && (0 == strcmp(sub, "memberships")))
