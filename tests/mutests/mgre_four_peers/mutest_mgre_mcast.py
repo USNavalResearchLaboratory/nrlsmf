@@ -1,53 +1,59 @@
-"""Example: mGRE with multicast underlay remote + nrlsmf CF among four routers.
+"""mGRE with a multicast underlay remote, among four routers.
 
 Topology (shared with other tests in this directory):
 
          h0 -- r0 -- lan0 --\\
          h1 -- r1 -- lan1 ---\\
-                              u0   (underlay: relays multicast between the LANs)
+                              u0   (underlay multicast)
          h2 -- r2 -- lan2 ---/
          h3 -- r3 -- lan3 --/
 
 What "multicast-underlay mGRE" means here
 -------------------------------------------
-The other two mGRE modes in this directory (mutest_mgre_static.py and
-mutest_mgre_nhrp.py) both solve "which peer does this packet go to" by
-building a table -- static or dynamic -- that resolves each peer's
-overlay address to a specific underlay unicast address, then sending
-one unicast-encapsulated copy per peer. This mode does something
-different: instead of a table, the tunnel's *remote* address is
-configured as an IP multicast group address. A single encapsulated
-transmission is sent once, to that group, and the underlay network's
-own multicast routing fans it out to every router that has joined the
-group -- no per-peer table, no unicast replication at the sender.
+The other mGRE modes in this directory (mutest_mgre_static.py and
+mutest_mgre_nhrp.py) resolve each peer's overlay address to an underlay
+unicast address and send one GRE copy per peer. Here the tunnel's
+*remote* address is an IP multicast group instead. Each packet goes out
+once, to that group, and the underlay's multicast delivers it to every
+router that joined the group.
 
-There's no real PIM multicast router available in this lab topology, so
-u0 stands in for "a multicast-capable underlay" by running nrlsmf
-itself in a pure dataplane role: `nrlsmf rmerge` across all four of its
-LAN-facing interfaces, which floods any multicast packet arriving on
-one of u0's interfaces out all the others. This is u0's *only* job in
-this test -- it does not participate in the GRE/mGRE overlay itself,
-and this nrlsmf instance on u0 is completely independent of the
-per-router overlay nrlsmf instances started later. A real deployment
-would use actual PIM multicast routing here instead of nrlsmf; this
-substitution exists purely to make the test self-contained without
-requiring a separate multicast routing daemon.
+The kernel joins the group on the underlay interface by itself when a
+GRE device whose remote is a group comes up, and decapsulates GRE sent
+to the group onto the device, so no ``ujoin`` is needed. nrlsmf needs
+no ``map`` either: it reads the remote from the device. ``show tunnel
+config`` reports the device as mode "multicast".
 
-What this example covers
--------------------------
-* Underlay dataplane on u0: `nrlsmf rmerge` across eth0..eth3, standing
-  in for real underlay multicast routing (see above).
-* Overlay: GRE tunnels on r0..r3 with a multicast remote address
-  (mgre0), so one underlay multicast group reaches all four routers
-  symmetrically -- no hub, no per-peer replication.
-* Overlay nrlsmf: classic flooding (`cf`) on each router's host LAN
-  plus mgre0, with `ujoin` on each router's underlay eth0.
-* Overlay multicast from host h0, received at h1/h2/h3.
+Two underlays, one after the other
+----------------------------------
+1. Flooding: u0 runs its own nrlsmf, ``rmerge`` across its four LANs,
+   so every multicast packet reaches every LAN whatever the routers
+   joined. This runs on any kernel.
+2. PIM: the flooding nrlsmf stops and u0 becomes a PIM-SM router (FRR
+   pimd, u0 is the RP, IGMP on each LAN) that forwards the group only
+   onto LANs where a router joined it. Every router but r0 sends from
+   off the RP's link, so pimd has to learn those senders from the
+   kernel's wrong-interface reports. If u0 never routes such a sender
+   (an old kernel without IGMPMSG_WRVIFWHOLE and a pimd without the
+   WRONGVIF fallback), this phase skips with that reason.
 
-See mutest_gre_p2p.py (point-to-point), mutest_mgre_static.py (static NBMA
-mGRE), mutest_mgre_nhrp.py (NHRP-resolved mGRE), and
-mutest_gre_external.py (external/metadata GRE) for the other GRE
-tunnel modes.
+What this test checks
+---------------------
+* Each router's kernel joins the group on eth0.
+* Overlay unicast works across the tunnel before nrlsmf runs.
+* show tunnel / show tunnel neighbors / show tunnel config.
+* Flooding underlay, classic flooding: one GRE copy per packet from
+  r0, to the group, and no unicast GRE copies; u0 delivers it to every
+  other router's LAN; every host gets the full rate; every host can
+  send to and receive from every other.
+* Flooding underlay, elastic (with-frr): every member router
+  acknowledges r0, r0 forwards on the tunnel, and the wire still
+  carries one copy per packet.
+* Flooding underlay: a router whose tunnel goes down leaves the group
+  and its host gets nothing while the others keep the full rate; back
+  up, it joins again and its host recovers.
+* PIM underlay: u0 sees each router's join and forwards the group to
+  every LAN; when a router's tunnel goes down, u0 stops sending the
+  group to that LAN, and starts again once it rejoins.
 """
 
 from munet.mutest.userapi import script_dir
@@ -56,7 +62,9 @@ from munet.mutest.userapi import step
 from munet.mutest.userapi import test_step
 from munet.mutest.userapi import wait_step
 
+import re
 import sys
+import time
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
@@ -64,28 +72,133 @@ from all_host_mcast import check_all_host_mcast
 from all_host_mcast import host_endpoints
 from four_peer_hosts import HOST_LANS
 from four_peer_hosts import RECV_HOSTS
+from four_peer_hosts import ROUTER_HOST_IFACE
+from four_peer_hosts import SOURCE_HOST_ADDR
 from four_peer_hosts import cleanup_iperf
+from four_peer_hosts import count_gre_pkts
+from four_peer_hosts import count_overlay_mcast_pkts
+from four_peer_hosts import enable_host_igmp
 from four_peer_hosts import setup_host_lan
 from four_peer_hosts import start_host_mcast_client
 from four_peer_hosts import start_overlay_mcast_servers
+from four_peer_hosts import wait_igmp_group
 from four_peer_hosts import wait_overlay_mcast_receivers
 from smf_cli import check_common_show
+from smf_cli import check_group_elastic
 from smf_cli import check_show_neighbors
 from smf_cli import check_show_tunnel
+from smf_cli import check_show_tunnel_config
+from smf_cli import cli_cmd
+from smf_cli import show_json
+from smf_cli import wait_oif_status
 
+# "u0" is u0's interface toward that router's LAN.
 ROUTERS = {
-    "r0": {"underlay": "10.0.0.2", "overlay": "172.16.0.1"},
-    "r1": {"underlay": "10.0.1.2", "overlay": "172.16.0.2"},
-    "r2": {"underlay": "10.0.2.2", "overlay": "172.16.0.3"},
-    "r3": {"underlay": "10.0.3.2", "overlay": "172.16.0.4"},
+    "r0": {"underlay": "10.0.0.2", "overlay": "172.16.0.1", "u0": "eth0"},
+    "r1": {"underlay": "10.0.1.2", "overlay": "172.16.0.2", "u0": "eth1"},
+    "r2": {"underlay": "10.0.2.2", "overlay": "172.16.0.3", "u0": "eth2"},
+    "r3": {"underlay": "10.0.3.2", "overlay": "172.16.0.4", "u0": "eth3"},
 }
+SENDER = "r0"
+U0_RP = "10.0.0.1"
+U0_IFACES = ",".join(cfg["u0"] for cfg in ROUTERS.values())
 
 UNDERLAY_MCAST = "239.1.1.1"
 OVERLAY_MCAST = "239.0.0.1"
 # Dedicated name: kernel fallback gre0 (remote any) steals the overlay
 # subnet if addressed; see tunnel-setup comments below.
 GRE_DEV = "mgre0"
-U0_IFACES = "eth0,eth1,eth2,eth3"
+
+WINDOW_S = 4
+# h0 sends 8 pps: about 32 packets in WINDOW_S.
+MIN_PKTS = 24
+MAX_PKTS = 40
+
+
+def inst(name):
+    return f"smf-{name}-mcast"
+
+
+def wire_counts():
+    """GRE from the sender to the group and to unicast, as u0 receives
+    it, and the group as u0 sends it onto each other router's LAN."""
+    sender = ROUTERS[SENDER]
+    to_group = count_gre_pkts(
+        step, "u0", sender["u0"],
+        f"src host {sender['underlay']} and dst host {UNDERLAY_MCAST}", window_s=WINDOW_S,
+    )
+    to_unicast = count_gre_pkts(
+        step, "u0", sender["u0"],
+        f"src host {sender['underlay']} and not dst net 224.0.0.0/4", window_s=WINDOW_S,
+    )
+    out = {}
+    for name, cfg in ROUTERS.items():
+        if name == SENDER:
+            continue
+        out[name] = count_gre_pkts(
+            step, "u0", cfg["u0"],
+            f"src host {sender['underlay']} and dst host {UNDERLAY_MCAST}", window_s=WINDOW_S,
+        )
+    return to_group, to_unicast, out
+
+
+def check_wire(label, absent=(), unchecked=()):
+    """unchecked: LANs whose count does not matter (the flooding underlay
+    sends to every LAN whether or not the router there joined)."""
+    to_group, to_unicast, out = wire_counts()
+    test_step(
+        MIN_PKTS <= to_group <= MAX_PKTS and to_unicast == 0,
+        f"[{label}] {SENDER} sends one GRE copy per packet to {UNDERLAY_MCAST}: "
+        f"{to_group} in {WINDOW_S}s (want {MIN_PKTS}..{MAX_PKTS}), unicast GRE {to_unicast} (want 0)",
+    )
+    for name, n in out.items():
+        if name in unchecked:
+            continue
+        if name in absent:
+            test_step(
+                n == 0,
+                f"[{label}] u0 does not send {UNDERLAY_MCAST} to {name}'s LAN ({n} in {WINDOW_S}s)",
+            )
+        else:
+            test_step(
+                n >= MIN_PKTS,
+                f"[{label}] u0 sends {UNDERLAY_MCAST} to {name}'s LAN ({n} in {WINDOW_S}s, "
+                f"want at least {MIN_PKTS})",
+            )
+
+
+def check_hosts(label, absent=()):
+    for host in RECV_HOSTS:
+        n = count_overlay_mcast_pkts(step, host, OVERLAY_MCAST, window_s=WINDOW_S)
+        if host in absent:
+            test_step(n == 0, f"[{label}] {host} gets no {OVERLAY_MCAST} ({n} in {WINDOW_S}s)")
+        else:
+            test_step(
+                n >= MIN_PKTS,
+                f"[{label}] {host} gets the full rate ({n} in {WINDOW_S}s, want at least {MIN_PKTS})",
+            )
+
+
+def wait_u0_joins(routers, present=True, timeout=60):
+    for name in routers:
+        iface = ROUTERS[name]["u0"]
+        if present:
+            wait_step(
+                "u0",
+                "vtysh -c 'show ip igmp groups'",
+                match=rf"{iface}\s+(\S+\s+)?{UNDERLAY_MCAST}",
+                desc=f"u0 IGMP has {UNDERLAY_MCAST} on {iface} ({name})",
+                timeout=timeout,
+            )
+        else:
+            wait_step(
+                "u0",
+                f"vtysh -c 'show ip igmp groups' | grep -cE '{iface} +([0-9.]+ +)?{UNDERLAY_MCAST}' || true",
+                match="0",
+                exact_match=True,
+                desc=f"u0 IGMP no longer has {UNDERLAY_MCAST} on {iface} ({name})",
+                timeout=timeout,
+            )
 
 
 section("Disable offloads and wait for underlay addresses")
@@ -140,34 +253,6 @@ for src in ROUTERS:
             timeout=20,
         )
 
-section("Underlay multicast relay on u0 (stand-in for real PIM routing)")
-
-# u0 is not part of the GRE/mGRE overlay -- this nrlsmf instance only
-# floods multicast between u0's four LAN interfaces, so GRE packets
-# addressed to UNDERLAY_MCAST reach every router. Stand-in for real
-# underlay multicast routing (e.g. PIM).
-step(
-    "u0",
-    "nrlsmf debug 4 "
-    "instance smf-u0-underlay "
-    f"rmerge {U0_IFACES} "
-    "&> nrlsmf-u0-underlay.log &",
-)
-wait_step(
-    "u0",
-    'pgrep -af "nrlsmf.*instance smf-u0-underlay"',
-    match="smf-u0-underlay",
-    desc="u0 underlay nrlsmf running",
-    timeout=20,
-)
-wait_step(
-    "u0",
-    'grep "regular group" nrlsmf-u0-underlay.log',
-    match="merge",
-    desc="u0 nrlsmf log shows merge group",
-    timeout=20,
-)
-
 section("Create mGRE tunnels (multicast underlay remote)")
 
 for name, cfg in ROUTERS.items():
@@ -182,8 +267,8 @@ for name, cfg in ROUTERS.items():
     step(name, f"ip link del {GRE_DEV} 2>/dev/null || true")
     # This is the defining difference from the other mGRE modes: remote
     # is a multicast group address, not a unicast peer or 0.0.0.0.
-    # Linux derives ikey/okey from the multicast remote; peers share
-    # that group.
+    # "ip tunnel" also sets ikey/okey to the group, the same on every
+    # router.
     step(
         name,
         f"ip tunnel add {GRE_DEV} mode gre "
@@ -204,10 +289,46 @@ for name, cfg in ROUTERS.items():
         match=UNDERLAY_MCAST,
         desc=f"{name} {GRE_DEV} remote is {UNDERLAY_MCAST}",
     )
+    # The kernel joins the group on the underlay interface when the
+    # device comes up; nrlsmf is not running yet.
+    wait_step(
+        name,
+        "ip maddr show dev eth0",
+        match=f"inet  {UNDERLAY_MCAST}",
+        desc=f"{name} kernel joined {UNDERLAY_MCAST} on eth0",
+        timeout=10,
+    )
 
-section("Overlay unicast across mGRE (before overlay nrlsmf)")
+section("[flooding] Underlay: nrlsmf rmerge on u0 floods multicast to every LAN")
 
-for src, scfg in ROUTERS.items():
+# This nrlsmf instance is u0's own, independent of the overlay instances
+# on r0..r3. It only relays multicast between u0's four LANs.
+step(
+    "u0",
+    "nrlsmf debug 4 "
+    "instance smf-u0-underlay "
+    f"rmerge {U0_IFACES} "
+    "&> nrlsmf-u0-underlay.log &",
+)
+wait_step(
+    "u0",
+    'pgrep -f "[n]rlsmf.*instance smf-u0-underlay" >/dev/null && echo running || echo stopped',
+    match="running",
+    desc="u0 underlay nrlsmf running",
+    timeout=20,
+)
+wait_step(
+    "u0",
+    'grep "regular group" nrlsmf-u0-underlay.log',
+    match="merge",
+    desc="u0 nrlsmf log shows merge group",
+    timeout=20,
+)
+check_common_show("u0", "smf-u0-underlay", group_name="merge")
+
+section("[flooding] Overlay unicast across mGRE (before overlay nrlsmf)")
+
+for src in ROUTERS:
     for dst, dcfg in ROUTERS.items():
         if src == dst:
             continue
@@ -219,22 +340,24 @@ for src, scfg in ROUTERS.items():
             timeout=20,
         )
 
-section("Start overlay nrlsmf classic flooding on mGRE (ujoin required)")
+section("Start overlay nrlsmf classic flooding on mGRE (no ujoin, no map)")
+
+# FRR IGMP on each host LAN; only elastic (with-frr) reads it.
+enable_host_igmp(step, wait_step, ROUTERS)
 
 for name in ROUTERS:
     step(
         name,
         "nrlsmf debug 4 "
-        f"instance smf-{name}-mcast "
-        f"add overlay,cf,eth1,{GRE_DEV} "
+        f"instance {inst(name)} "
+        f"add overlay,cf,{ROUTER_HOST_IFACE},{GRE_DEV} "
         f"layered {GRE_DEV} "
-        f"ujoin {UNDERLAY_MCAST},eth0 "
         "&> nrlsmf-mgre-mcast.log &",
     )
     wait_step(
         name,
-        f'pgrep -af "nrlsmf.*instance smf-{name}-mcast"',
-        match=f"smf-{name}-mcast",
+        f'pgrep -f "[n]rlsmf.*instance {inst(name)}" >/dev/null && echo running || echo stopped',
+        match="running",
         desc=f"{name} nrlsmf running on {GRE_DEV}",
         timeout=20,
     )
@@ -246,14 +369,12 @@ for name in ROUTERS:
         timeout=20,
     )
 
-section("nrlsmf --cli show tunnel / neighbors (json, multicast-underlay remote)")
+section("nrlsmf --cli show tunnel / neighbors / config (multicast-underlay remote)")
 
-check_common_show("u0", "smf-u0-underlay", group_name="merge")
 for name, cfg in ROUTERS.items():
-    inst = f"smf-{name}-mcast"
-    check_common_show(name, inst, group_name="overlay", ifaces=("eth1", GRE_DEV))
+    check_common_show(name, inst(name), group_name="overlay", ifaces=(ROUTER_HOST_IFACE, GRE_DEV))
     check_show_tunnel(
-        name, inst, GRE_DEV,
+        name, inst(name), GRE_DEV,
         local=cfg["underlay"],
         remotes=[UNDERLAY_MCAST],
         overlay_ip=cfg["overlay"],
@@ -261,65 +382,222 @@ for name, cfg in ROUTERS.items():
     )
     # Device remote is the underlay group. NOARP, so no per-peer overlay neigh.
     check_show_neighbors(
-        name, inst, GRE_DEV,
+        name, inst(name), GRE_DEV,
         remotes=[UNDERLAY_MCAST],
         min_count=1,
     )
+    cli_cmd(name, "show tunnel config", inst(name))
+    check_show_tunnel_config(
+        name, inst(name), GRE_DEV, "multicast",
+        inject=[UNDERLAY_MCAST],
+        groups={},
+    )
 
-section("[Mcast] Overlay multicast: h0 -> SMF -> h1/h2/h3")
+section("[flooding cf] Overlay multicast: h0 -> SMF -> h1/h2/h3")
 
-step(
-    "r0",
-    f"tcpdump -l -n -i eth0 'proto gre or host {UNDERLAY_MCAST}' "
-    "> tcpdump-r0-eth0.log 2>&1 &",
-)
-step(
-    "r0",
-    f"tcpdump -l -n -i {GRE_DEV} 'host {OVERLAY_MCAST}' "
-    "> tcpdump-r0-mgre0.log 2>&1 &",
-)
-step(
-    "r1",
-    f"tcpdump -l -n -i eth0 'proto gre or host {UNDERLAY_MCAST}' "
-    "> tcpdump-r1-eth0.log 2>&1 &",
-)
-step(
-    "r1",
-    f"tcpdump -l -n -i {GRE_DEV} 'host {OVERLAY_MCAST}' "
-    "> tcpdump-r1-mgre0.log 2>&1 &",
-)
-step("r0", "sleep 1")
-
-RECEIVERS = RECV_HOSTS
-start_overlay_mcast_servers(step, RECEIVERS, OVERLAY_MCAST)
+start_overlay_mcast_servers(step, RECV_HOSTS, OVERLAY_MCAST)
 start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
-wait_overlay_mcast_receivers(wait_step, RECEIVERS)
+wait_overlay_mcast_receivers(wait_step, RECV_HOSTS)
+check_wire("flooding cf")
+check_hosts("flooding cf")
 
-step("r0", "pkill tcpdump || true")
-step("r1", "pkill tcpdump || true")
-step("r0", "echo '=== r0 eth0 ==='; cat tcpdump-r0-eth0.log || true")
-step("r0", "echo '=== r0 mgre0 ==='; cat tcpdump-r0-mgre0.log || true")
-step("r1", "echo '=== r1 eth0 ==='; cat tcpdump-r1-eth0.log || true")
-step("r1", "echo '=== r1 mgre0 ==='; cat tcpdump-r1-mgre0.log || true")
-
-section("[Mcast] Every host sends and receives the same group")
+section("[flooding cf] Every host sends and receives the same group")
 
 check_all_host_mcast(
     step, wait_step, host_endpoints(HOST_LANS), OVERLAY_MCAST, "multicast underlay",
 )
 
+section("[flooding elastic] Runtime with-frr + elastic overlay")
+
+start_overlay_mcast_servers(step, RECV_HOSTS, OVERLAY_MCAST)
+start_host_mcast_client(step, wait_step, OVERLAY_MCAST)
+for name in RECV_HOSTS:
+    router = "r" + name[1:]
+    wait_igmp_group(wait_step, router, OVERLAY_MCAST)
+for name in ROUTERS:
+    cli_cmd(name, "with-frr", inst(name))
+    cli_cmd(name, "elastic overlay", inst(name))
+    check_group_elastic(
+        name, inst(name), "overlay", enabled=True,
+        ifaces=(ROUTER_HOST_IFACE, GRE_DEV),
+    )
+
+# Every member router acknowledges r0 over the group-remote tunnel, so
+# r0 forwards the flow on it.
+wait_oif_status(
+    SENDER, inst(SENDER), OVERLAY_MCAST, GRE_DEV, "FORWARD",
+    src=SOURCE_HOST_ADDR, timeout=40,
+)
+want_relays = sorted(cfg["underlay"] for n, cfg in ROUTERS.items() if n != SENDER)
+relays = []
+deadline = time.time() + 30
+while time.time() < deadline:
+    rows = show_json(SENDER, "show groups memberships", inst(SENDER)) or []
+    relays = []
+    for row in rows:
+        if (isinstance(row, dict) and row.get("MCastAddr") == OVERLAY_MCAST
+                and row.get("Interface") == GRE_DEV):
+            relays = sorted(row.get("DownstreamRelays") or [])
+    if relays == want_relays:
+        break
+    time.sleep(2)
+test_step(
+    relays == want_relays,
+    f"[flooding elastic] {SENDER} {GRE_DEV} downstream relays are {relays} (want {want_relays})",
+)
+check_wire("flooding elastic")
+check_hosts("flooding elastic")
+
+
+def r3_tunnel_down():
+    step("r3", f"ip link set {GRE_DEV} down")
+    wait_step(
+        "r3",
+        f"ip maddr show dev eth0 | grep -c '{UNDERLAY_MCAST}' || true",
+        match="0",
+        exact_match=True,
+        desc=f"r3 kernel left {UNDERLAY_MCAST} on eth0",
+        timeout=10,
+    )
+
+
+def r3_tunnel_up():
+    step("r3", f"ip link set {GRE_DEV} up")
+    wait_step(
+        "r3",
+        "ip maddr show dev eth0",
+        match=f"inet  {UNDERLAY_MCAST}",
+        desc=f"r3 kernel joined {UNDERLAY_MCAST} on eth0 again",
+        timeout=10,
+    )
+
+
+section("[flooding leave] r3's tunnel down: h3 gets nothing, the others keep it")
+
+r3_tunnel_down()
+time.sleep(4)
+# u0 still floods the group onto r3's LAN; r3 no longer takes it in.
+check_wire("flooding leave", unchecked=("r3",))
+check_hosts("flooding leave", absent=("h3",))
+
+section("[flooding rejoin] r3's tunnel back up: h3 recovers")
+
+r3_tunnel_up()
+time.sleep(8)
+check_wire("flooding rejoin")
+check_hosts("flooding rejoin")
+
+section("[pim] Underlay: stop u0's flooding nrlsmf, run PIM-SM (u0 is the RP)")
+
+step("u0", 'pkill -f "[n]rlsmf.*instance smf-u0-underlay" || true')
+wait_step(
+    "u0",
+    'pgrep -f "[n]rlsmf.*instance smf-u0-underlay" >/dev/null && echo running || echo stopped',
+    match="stopped",
+    desc="u0 underlay nrlsmf stopped",
+    timeout=15,
+)
+# pimd has run on u0 from the start (u0/etc.frr/daemons) with no PIM or
+# IGMP interface, so it did nothing during the flooding phase.
+wait_step(
+    "u0",
+    "pgrep -x pimd >/dev/null && echo running || echo stopped",
+    match="running",
+    desc="u0 pimd is running",
+    timeout=15,
+)
+u0_cfg = f"-c 'configure terminal' -c 'ip pim rp {U0_RP} {UNDERLAY_MCAST}/32' "
+for cfg in ROUTERS.values():
+    u0_cfg += f"-c 'interface {cfg['u0']}' -c 'ip pim' -c 'ip igmp' -c 'exit' "
+step("u0", f"vtysh {u0_cfg}")
+wait_step(
+    "u0",
+    "vtysh -c 'show ip pim rp-info'",
+    match=U0_RP,
+    desc=f"u0 pimd has {U0_RP} as the RP",
+    timeout=15,
+)
+for cfg in ROUTERS.values():
+    wait_step(
+        "u0",
+        "vtysh -c 'show ip pim interface'",
+        match=cfg["u0"],
+        desc=f"u0 PIM on {cfg['u0']}",
+        timeout=30,
+    )
+wait_u0_joins(ROUTERS)
+
+
+def u0_routes_offlink_sender(name, timeout=20):
+    """True once u0 routes name's GRE to the group as its own (S,G).
+
+    name is not on the RP's link, so pimd learns it only from the
+    kernel's wrong-interface reports. The overlay pings make name send
+    GRE to the group even if nothing else is.
+    """
+    src = ROUTERS[name]["underlay"]
+    dst = ROUTERS[SENDER]["overlay"]
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        step(name, f"ping -c1 -W1 -I {GRE_DEV} {dst} >/dev/null 2>&1 || true")
+        for line in step("u0", "ip mroute show").splitlines():
+            # A routed entry: resolved, with at least one outgoing vif.
+            # An unresolved entry also lists the (S,G), with no Oifs.
+            if (f"({src},{UNDERLAY_MCAST})" in line and "State: resolved" in line
+                    and re.search(r"Oifs:\s+(?!State:)\S", line)):
+                return True
+    return False
+
+
+def pim_phase():
+    section("[pim] u0 routes a sender that is not on the RP's link")
+
+    if not u0_routes_offlink_sender("r1"):
+        step("u0", "ip -s mroute show")
+        step("u0", "vtysh -c 'show version'")
+        test_step(
+            True,
+            "SKIP: PIM underlay phase: u0 (FRR pimd) never routes a sender "
+            "that is not on the RP's link (no IGMPMSG_WRVIFWHOLE from this "
+            "kernel and no WRONGVIF fallback in this pimd)",
+        )
+        return
+
+    section("[pim cf] u0 forwards the group to every LAN that joined")
+
+    check_wire("pim")
+    check_hosts("pim")
+    step("u0", "vtysh -c 'show ip mroute'")
+
+    section("[pim leave] r3's tunnel down: u0 stops sending the group to r3's LAN")
+
+    r3_tunnel_down()
+    # IGMP leave, then u0's last member query.
+    wait_u0_joins(("r3",), present=False)
+    time.sleep(4)
+    check_wire("pim leave", absent=("r3",))
+    check_hosts("pim leave", absent=("h3",))
+
+    section("[pim rejoin] r3's tunnel back up: u0 sends to r3's LAN again")
+
+    r3_tunnel_up()
+    wait_u0_joins(("r3",))
+    time.sleep(8)
+    check_wire("pim rejoin")
+    check_hosts("pim rejoin")
+
+
+pim_phase()
+
 section("Cleanup")
 
-cleanup_iperf(step, RECEIVERS)
+cleanup_iperf(step, RECV_HOSTS)
 for name in ROUTERS:
     step(name, "pkill nrlsmf || true")
     wait_step(
         name,
-        "pgrep -af nrlsmf || true",
-        match="",
+        "pgrep -x nrlsmf >/dev/null && echo running || echo stopped",
+        match="stopped",
         desc=f"{name} nrlsmf stopped",
         timeout=15,
     )
-
-step("u0", "pkill nrlsmf || true")
-test_step(True, "mGRE underlay-mcast four-router mutest completed")

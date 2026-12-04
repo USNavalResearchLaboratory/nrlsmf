@@ -24,8 +24,10 @@ spoke→hub and hub→spokes, so the hub must replicate overlay multicast.
 `u0` is the "underlay" node — it plays the role of the WAN/network that
 a real GRE tunnel would cross, and that the operator running the
 overlay generally does *not* control. It runs no GRE/nrlsmf overlay of
-its own except in the multicast-underlay test, where it stands in for
-real underlay multicast routing (PIM) as a pure dataplane relay. It is
+its own. In the multicast-underlay test it is the underlay multicast,
+first as a dumb flooding relay (its own nrlsmf, `rmerge` across its
+LANs) and then as a PIM-SM router (FRR `pimd`, u0 as the RP, IGMP on
+each LAN) that only forwards the group to LANs that joined it. It is
 never given an NHRP role, for the same reason: NHRP is part of the
 overlay's own control plane and belongs on operator-controlled
 infrastructure, not on the untrusted transit network.
@@ -42,7 +44,7 @@ still one of the operator's own four routers, just doing double duty.
 | `mutest_gre_linklocal.py` | Point-to-point GRE, r0<->r1, `tunnel` group with elastic and then advertise | N/A — one fixed peer. Link-local multicast is forwarded at the send rate; other multicast stays under elastic flow control |
 | `mutest_mgre_static.py` | Multipoint GRE, static NBMA | Kernel `ip neigh` for overlay unicast; nrlsmf `map <gre>,<local>,dynamic` learns those dests for overlay multicast inject. `dynamic` must skip multicast neighbor entries and entries mapped to the router's own underlay address, and must keep a peer while any of its overlay addresses still maps to it. GRO on `gre1` must still run while nrlsmf reads GRE. Ends with runtime `with-frr` + `elastic overlay` on the same `eth1,gre1` group (keep h1, stop h2/h3; idle hosts at most 1 pps). |
 | `mutest_mgre_nhrp.py` | Multipoint GRE, NHRP-resolved | FRR `nhrpd` programs kernel `ip neigh` (hub/NHS on `r3`, never `u0`); nrlsmf `map …,dynamic` learns those dests. Spokes are layered; the hub is not (overlay-mcast replicator). |
-| `mutest_mgre_mcast.py` | Multipoint GRE, multicast underlay remote | Nothing — underlay multicast fan-out delivers to every peer from one transmission |
+| `mutest_mgre_mcast.py` | Multipoint GRE, multicast underlay remote | Nothing: the device remote is the group, the kernel joins it on `eth0` (no `ujoin`, no `map`), and the underlay delivers one transmission to every router. First over a flooding underlay (u0's own nrlsmf `rmerge`): checked on the wire at u0 (one copy per packet to the group, no unicast GRE), with classic flooding and with `elastic`, and by taking one router's tunnel down (its host gets nothing) and back up. Then over a PIM underlay (FRR `pimd` on u0), where u0 must stop sending the group to a router that left; that phase skips if u0 cannot route senders off the RP's link (old kernel and old pimd) |
 | `mutest_mgre_elastic_ack.py` | Multipoint GRE, static NBMA, `elastic` with two relays | Each elastic acknowledgement must be encapsulated to the flow's relay (the outer GRE source of the data), never the flow source. Checked on the wire at u0 and in `show groups details`, normally, with no previous hop at all (the capture reporting the inner source, `NRLSMF_TEST_CAPTURE_INNER_SRC=1`), and with GRE protected by IPsec (ESP transport mode) |
 | `mutest_mgre_linklocal_replicate.py` | Multipoint GRE, static NBMA, OSPF (broadcast network) on `gre1` | Kernel `ip neigh` for overlay unicast. OSPF hellos to 224.0.0.5 get the group as outer destination, which no remote-any device decapsulates, so no adjacency forms without nrlsmf or with nrlsmf alone (`linkLocalReplicate` is off by default). With `linkLocalReplicate on`, nrlsmf copies the router's own link-local multicast to each mapped peer as unicast-outer GRE; all four routers then reach Full or 2-Way and learn OSPF routes over `gre1`. ospfd runs with `no proactive-arp`: on Linux 5.16 and later its neighbor probe clears the static NBMA entries |
 | `mutest_mgre_second_path.py` | Multipoint GRE, static NBMA, plus the shared `side` LAN (`eth2`) as a second path | Kernel `ip neigh`; nrlsmf `map <gre>,<local>,dynamic`. Both paths are layered and in one `elastic` group with `with-frr`, and the side LAN is an `igmpProxy` interface. With both paths up, a router that gets the side LAN copy first forwards it into `gre1` to every peer, the sender's router included; elastic keeps that copy back to about 1 pps per peer. With the side LAN down on every router nothing may come back over `gre1` and every host still gets the full rate; once it is back up, nrlsmf forwards on it again |
@@ -52,7 +54,9 @@ Each file's docstring explains its mode in detail, including how it
 compares to the others and what it demonstrates about nrlsmf's `map`/
 `ujoin`/`uleave` commands. Static NBMA and NHRP overlay multicast use
 `map <gre>,<local>,dynamic` (learn from `ip neigh`; nhrpd fills that
-table in the NHRP test, and the hub is the overlay-mcast replicator). Multicast-underlay mGRE uses `ujoin`.
+table in the NHRP test, and the hub is the overlay-mcast replicator). Multicast-underlay mGRE needs neither `map` nor `ujoin`.
+Every test checks `show tunnel config` for its device's mode and the
+underlay destinations it sends overlay multicast to.
 External/metadata GRE uses explicit unicast `map`s because the device
 has no endpoints to auto-discover and no `ip neigh` table to learn.
 `0.0.0.0` is the kernel wildcard remote, not a learn switch.

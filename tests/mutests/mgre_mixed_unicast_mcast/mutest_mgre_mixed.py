@@ -69,6 +69,7 @@ from smf_cli import check_common_show
 from smf_cli import check_group_elastic
 from smf_cli import check_show_neighbors
 from smf_cli import check_show_tunnel
+from smf_cli import check_show_tunnel_config
 from smf_cli import cli_cmd
 from smf_cli import wait_em_flow
 from smf_cli import wait_em_managed
@@ -292,7 +293,7 @@ for name, cfg in ROUTERS.items():
         timeout=20,
     )
 
-section("nrlsmf --cli show tunnel / neighbors (json, mixed inject dests)")
+section("nrlsmf --cli show tunnel / neighbors / config (json, mixed inject dests)")
 
 # r0/r1/r2 map underlay mcast + unicast-only remotes; r3/r4 map every other
 # router as unicast. Overlay pings populate Neighbor IP from kernel neigh.
@@ -316,6 +317,14 @@ for name, cfg in ROUTERS.items():
         neighbor_ips=[ocfg["overlay"] for other, ocfg in ROUTERS.items() if other != name],
         min_count=len(remotes),
         want_c=True,
+    )
+    # Wildcard remote: a group map plus unicast maps is "mixed"; unicast
+    # maps only is "static". Only r0/r1/r2 ujoin the group.
+    check_show_tunnel_config(
+        name, inst, GRE_DEV,
+        "mixed" if name in MCAST_ROUTERS else "static",
+        inject=remotes,
+        groups={UNDERLAY_MCAST: "eth0"} if name in MCAST_ROUTERS else {},
     )
 
 section("[Mixed] Overlay multicast: h0 -> SMF -> h1/h2/h3/h4")
