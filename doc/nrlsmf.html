@@ -1204,12 +1204,22 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</pre><p>On A, B, 
             <br><code class="literal">&lt;iface2&gt;...]</code></td><td>Add or remove elements of a Composite Interface Device
               associated with an SMF virtual interface.</td></tr><tr><td><code class="literal">layered &lt;ifaceList&gt;</code></td><td>Mark interfaces as layered, indicating they have their
               own underlying multicast distribution mechanism.</td></tr><tr><td><code class="literal">igmpProxy &lt;ifaceList&gt;</code></td><td>Send IGMP joins on listed interfaces for groups of
-              interest. Typically used with layered interfaces.</td></tr><tr><td><code class="literal">encapsulate &lt;ifaceList&gt;</code></td><td>Use IPIP encapsulation for outbound unicast packets on
+              interest. Typically used with layered interfaces.</td></tr><tr><td><code class="literal">linkLocalReplicate [&lt;iface&gt;,]{on|off}</code></td><td>On multipoint GRE devices with no remote (remote
+              0.0.0.0, not external), copy link-local multicast
+              (224.0.0.0/24, except nrlsmf's own 224.0.0.55) that this
+              router sends to each mapped unicast peer, so that peers
+              receive it without any packet rewrite. Peers come from
+              <code class="literal">map</code>, including <code class="literal">dynamic</code>
+              maps. Without an interface the setting applies to every
+              such device that has no setting of its own; with one it
+              applies to that device only. The kernel device must
+              already exist, but it may be given before nrlsmf adds the
+              device. Linux only. (default = off)</td></tr><tr><td><code class="literal">encapsulate &lt;ifaceList&gt;</code></td><td>Use IPIP encapsulation for outbound unicast packets on
               listed SMF device interfaces.</td></tr><tr><td><code class="literal">filterDups {on | off}</code></td><td>Enable or disable duplicate packet filtering for SMF
               device operation. (default = on)</td></tr><tr><td><code class="literal">route
               &lt;dstAddr&gt;,&lt;nextHopAddr&gt;</code></td><td>Add a debug route used with encapsulation testing.</td></tr></tbody></table></div></div><br class="table-break"></div><div class="sect2"><div class="titlepage"><div><div><h3 class="title"><a name="VrfFrr"></a>VRF and FRR Integration</h3></div></div></div><p><span class="application">nrlsmf</span> can associate interfaces with named
       virtual routing and forwarding (VRF) contexts. When run alongside FRR,
-      VRF information may be imported at startup.</p><div class="table"><a name="id2458"></a><p class="title"><b>Table 8. VRF Commands</b></p><div class="table-contents"><table class="table" summary="VRF Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">vrf</code>
+      VRF information may be imported at startup.</p><div class="table"><a name="id2464"></a><p class="title"><b>Table 8. VRF Commands</b></p><div class="table-contents"><table class="table" summary="VRF Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">vrf</code>
             <br><code class="literal">&lt;vrf-name&gt;,</code>
             <br><code class="literal">[&lt;vrf-id&gt;,]&lt;ifaceList&gt;</code></td><td>Associate one or more interfaces with the named VRF. An
               optional numeric VRF identifier may be supplied.</td></tr><tr><td><code class="literal">with-frr</code></td><td>Run alongside FRR and pull configuration where appropriate,
@@ -1217,7 +1227,7 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</pre><p>On A, B, 
               command line.</td></tr></tbody></table></div></div><br class="table-break"></div><div class="sect2"><div class="titlepage"><div><div><h3 class="title"><a name="JsonConfig"></a>JSON Configuration</h3></div></div></div><p><span class="application">nrlsmf</span> supports loading and saving
       configuration in JSON format. Some advanced options (including GRE tunnel
       mapping) are not yet available via JSON and must be configured using
-      command-line or remote control commands.</p><div class="table"><a name="id2480"></a><p class="title"><b>Table 9. Configuration Commands</b></p><div class="table-contents"><table class="table" summary="Configuration Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">load &lt;configFile&gt;</code></td><td>Load an nrlsmf JSON configuration file at startup or at
+      command-line or remote control commands.</p><div class="table"><a name="id2486"></a><p class="title"><b>Table 9. Configuration Commands</b></p><div class="table-contents"><table class="table" summary="Configuration Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">load &lt;configFile&gt;</code></td><td>Load an nrlsmf JSON configuration file at startup or at
               run-time.</td></tr><tr><td><code class="literal">save &lt;configFile&gt;</code></td><td>Save the current configuration to a JSON file, typically
               upon exit.</td></tr><tr><td><code class="literal">stats</code></td><td>Return interface and group information via the remote
               control interface.</td></tr></tbody></table></div></div><br class="table-break"></div><p>The "Remote-only Commands" listed here can be invoked only via the
@@ -1233,7 +1243,7 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</pre><p>On A, B, 
     list. The "selectorMac" and "neighborMac" apply to control of S-MPR
     forwarding. The "mneBlockMac" command is provided to support proper SMF
     behavior in the <a class="ulink" href="http://cs.itd.nrl.navy.mil/products" target="_top">NRL
-    Mobile Network Emulation (MNE)</a> environment.</p><div class="table"><a name="id2504"></a><p class="title"><b>Table 10. Remote-only Commands</b></p><div class="table-contents"><table class="table" summary="Remote-only Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">selectorMac</code>
+    Mobile Network Emulation (MNE)</a> environment.</p><div class="table"><a name="id2510"></a><p class="title"><b>Table 10. Remote-only Commands</b></p><div class="table-contents"><table class="table" summary="Remote-only Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">selectorMac</code>
             <br><code class="literal">&lt;binary macAddrArray&gt;</code></td><td>This command can be used by external processes (e.g.,
               <span class="application">nrlolsrd</span>) to control
               <span class="application">nrlsmf</span> S-MPR forwarding. This command
@@ -1346,11 +1356,24 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</pre><p>On A, B, 
     support none, one, or both. When JSON is wanted, <code class="literal">json</code>
     is always the last modifier (for example
     "<code class="literal">show groups brief json</code>").
+    Commands, subcommands, and modifiers may be abbreviated when the
+    prefix is unique (for example "<code class="literal">show ver</code>" or
+    "<code class="literal">show int grouping json</code>").
     Older one-shot verbs such as <code class="literal">stats</code> and
     <code class="literal">groupsj</code> still work for compatibility. Configuration
     commands (for example "<code class="literal">nrlsmf --cli -c "debug 2"</code>",
     "<code class="literal">with-frr</code>", or "<code class="literal">elastic overlay</code>")
-    are sent without waiting for a response. Use "<code class="literal">-i</code>" when
+    are sent without waiting for a response. Status queries
+    (<code class="literal">show</code>, <code class="literal">ping</code>, and the older
+    one-shot verbs) are answered on the same datagram socket to the
+    sender. A client that binds its own socket (for example FRR/NOS)
+    is a named sender, so the reply goes to that path. Configuration
+    commands from a named sender are also acknowledged with
+    <code class="literal">ok</code> or <code class="literal">failed</code>. The
+    <code class="literal">smfServer</code> destination is only the fallback for
+    unnamed senders (for example <span class="application">nrlolsr</span>);
+    those senders do not receive configuration acknowledgements.
+    Use "<code class="literal">-i</code>" when
     the target process was started with a non-default
     <code class="literal">instance</code> name. Run "<code class="literal">nrlsmf --cli ?</code>"
     for the show-command list.</p><p>On an Elastic build, <code class="literal">show interface</code> includes
