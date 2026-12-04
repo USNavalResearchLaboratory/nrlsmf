@@ -88,7 +88,7 @@ void SmartController::HandleIGMP(ProtoPktIGMP& igmpMsg, const ProtoAddress& srcI
             {
                 ProtoAddress groupAddr;
                 groupRecord.GetGroupAddress(groupAddr);
-                if (groupAddr.IsLinkLocal()) break;  // ignoore link local join / leave messages
+                if (groupAddr.IsLinkLocal()) continue;  // skip a link local record, keep reading the rest
                 unsigned int nsrc = groupRecord.GetNumSources();
                 if (0 == nsrc)
                 {
