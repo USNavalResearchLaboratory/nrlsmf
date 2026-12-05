@@ -799,7 +799,15 @@ nrlsmf --cli [-i &lt;instanceName&gt;] -c "&lt;command&gt;" [-c "&lt;command&gt;
         also used to identify the correct interface for elastic control
         messages (for example, EM_ACK). JSON configuration file support
         for GRE tunnel mapping is not yet available; use command-line or
-        run-time remote control commands instead.</p></div><div class="sect3"><div class="titlepage"><div><div><h4 class="title"><a name="GREPointToPoint"></a>Point-to-Point GRE</h4></div></div></div><p>A point-to-point GRE tunnel has one fixed local address and
+        run-time remote control commands instead.</p><p>An EM_ACK sets a flow to FORWARD for the whole interface.
+        On an mGRE interface that sends overlay multicast as one copy per
+        unicast peer, the flow then goes at full rate only to the peers
+        whose EM_ACK arrived from their mapped underlay address. The other
+        peers keep receiving it at the LIMIT rate, as before any EM_ACK.
+        If any acknowledging peer does not match a mapped address, every
+        peer gets the full rate. An mGRE interface whose remote is an underlay
+        multicast group sends one copy that reaches every peer, so it is
+        not affected.</p></div><div class="sect3"><div class="titlepage"><div><div><h4 class="title"><a name="GREPointToPoint"></a>Point-to-Point GRE</h4></div></div></div><p>A point-to-point GRE tunnel has one fixed local address and
         one fixed remote address, configured once at tunnel setup. There
         is no ambiguity about where an outbound packet goes, so no
         ongoing peer-resolution mechanism is needed.</p><p><span class="emphasis"><em>Topology:</em></span></p><pre class="programlisting">      Node A                        WAN / Underlay                    Node B
@@ -1119,7 +1127,7 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</pre><p>On A, B, 
         apply (no <code class="literal">ip neigh</code>).</p><p><span class="emphasis"><em>nrlsmf configuration (Node A):</em></span></p><pre class="programlisting">nrlsmf add overlay,cf,gre0 \
        layered gre0 \
        map gre0,10.0.0.2,10.0.1.2 \
-       map gre0,10.0.0.2,10.0.2.2</pre></div><div class="sect3"><div class="titlepage"><div><div><h4 class="title"><a name="GREModeFit"></a>Where Each Mode Fits</h4></div></div></div><div class="table"><a name="id2280"></a><p class="title"><b>Table 5. GRE / mGRE modes</b></p><div class="table-contents"><table class="table" summary="GRE / mGRE modes" border="1"><colgroup><col class="Mode"><col class="Resolution"><col class="Nrlsmf"><col class="Use"></colgroup><thead><tr><th>Mode</th><th>Peer resolution</th><th>nrlsmf extras</th><th>Typical use</th></tr></thead><tbody><tr><td>P2P GRE</td><td>Fixed at setup</td><td>typically <span class="command"><strong>layered</strong></span></td><td>Two fixed sites; MANET-island bridging over a WAN
+       map gre0,10.0.0.2,10.0.2.2</pre></div><div class="sect3"><div class="titlepage"><div><div><h4 class="title"><a name="GREModeFit"></a>Where Each Mode Fits</h4></div></div></div><div class="table"><a name="id2281"></a><p class="title"><b>Table 5. GRE / mGRE modes</b></p><div class="table-contents"><table class="table" summary="GRE / mGRE modes" border="1"><colgroup><col class="Mode"><col class="Resolution"><col class="Nrlsmf"><col class="Use"></colgroup><thead><tr><th>Mode</th><th>Peer resolution</th><th>nrlsmf extras</th><th>Typical use</th></tr></thead><tbody><tr><td>P2P GRE</td><td>Fixed at setup</td><td>typically <span class="command"><strong>layered</strong></span></td><td>Two fixed sites; MANET-island bridging over a WAN
                 hop</td></tr><tr><td>mGRE Mode A (NHRP)</td><td>Dynamic, per-peer unicast (FRR
                 <span class="application">nhrpd</span>)</td><td><code class="literal">map &#8230;,dynamic</code> (or explicit
                 unicast <span class="command"><strong>map</strong></span>s); spokes
@@ -1178,7 +1186,7 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</pre><p>On A, B, 
             transmission per mapped remote (unicast peer or underlay
             group), still using that same relay decision. Overlay GRE
             interfaces are typically <span class="command"><strong>layered</strong></span>; the
-            NHRP hub is not, because it replicates overlay multicast.</p></li></ul></div></div><div class="sect3"><div class="titlepage"><div><div><h4 class="title"><a name="GRETunnelCommands"></a>GRE Tunnel Commands</h4></div></div></div><div class="table"><a name="id2371"></a><p class="title"><b>Table 6. GRE Tunnel Commands</b></p><div class="table-contents"><table class="table" summary="GRE Tunnel Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">map</code>
+            NHRP hub is not, because it replicates overlay multicast.</p></li></ul></div></div><div class="sect3"><div class="titlepage"><div><div><h4 class="title"><a name="GRETunnelCommands"></a>GRE Tunnel Commands</h4></div></div></div><div class="table"><a name="id2372"></a><p class="title"><b>Table 6. GRE Tunnel Commands</b></p><div class="table-contents"><table class="table" summary="GRE Tunnel Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">map</code>
             <br><code class="literal">&lt;iface&gt;,&lt;localAddr&gt;</code>
             <br><code class="literal">[,&lt;remoteAddr&gt;]</code></td><td>Associate tunnel endpoint address information with
                 &lt;<code class="literal">iface</code>&gt;. If
@@ -1266,7 +1274,7 @@ Group            Interface        GRE demux
         there.</p></div></div><div class="sect2"><div class="titlepage"><div><div><h3 class="title"><a name="VirtualInterfaces"></a>Virtual Interface Commands</h3></div></div></div><p>SMF supports virtual interface constructs that associate a
       user-space forwarding path with one or more underlying physical
       interfaces. These are commonly used for host integration, composite
-      devices, and encapsulation.</p><div class="table"><a name="id2467"></a><p class="title"><b>Table 7. Virtual Interface Commands</b></p><div class="table-contents"><table class="table" summary="Virtual Interface Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">device</code>
+      devices, and encapsulation.</p><div class="table"><a name="id2468"></a><p class="title"><b>Table 7. Virtual Interface Commands</b></p><div class="table-contents"><table class="table" summary="Virtual Interface Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">device</code>
             <br><code class="literal">&lt;vifName&gt;,&lt;ifaceName&gt;</code>
             <br><code class="literal">[/{t|r|d}][,&lt;addr&gt;...]</code></td><td>Create a virtual SMF interface (vif) associated with one
               or more physical interfaces. Optional flags on
@@ -1294,7 +1302,7 @@ Group            Interface        GRE demux
               device operation. (default = on)</td></tr><tr><td><code class="literal">route
               &lt;dstAddr&gt;,&lt;nextHopAddr&gt;</code></td><td>Add a debug route used with encapsulation testing.</td></tr></tbody></table></div></div><br class="table-break"></div><div class="sect2"><div class="titlepage"><div><div><h3 class="title"><a name="VrfFrr"></a>VRF and FRR Integration</h3></div></div></div><p><span class="application">nrlsmf</span> can associate interfaces with named
       virtual routing and forwarding (VRF) contexts. When run alongside FRR,
-      VRF information may be imported at startup.</p><div class="table"><a name="id2525"></a><p class="title"><b>Table 8. VRF Commands</b></p><div class="table-contents"><table class="table" summary="VRF Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">vrf</code>
+      VRF information may be imported at startup.</p><div class="table"><a name="id2526"></a><p class="title"><b>Table 8. VRF Commands</b></p><div class="table-contents"><table class="table" summary="VRF Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">vrf</code>
             <br><code class="literal">&lt;vrf-name&gt;,</code>
             <br><code class="literal">[&lt;vrf-id&gt;,]&lt;ifaceList&gt;</code></td><td>Associate one or more interfaces with the named VRF. An
               optional numeric VRF identifier may be supplied.</td></tr><tr><td><code class="literal">with-frr</code></td><td>Run alongside FRR and pull configuration where appropriate,
@@ -1302,7 +1310,7 @@ Group            Interface        GRE demux
               command line.</td></tr></tbody></table></div></div><br class="table-break"></div><div class="sect2"><div class="titlepage"><div><div><h3 class="title"><a name="JsonConfig"></a>JSON Configuration</h3></div></div></div><p><span class="application">nrlsmf</span> supports loading and saving
       configuration in JSON format. Some advanced options (including GRE tunnel
       mapping) are not yet available via JSON and must be configured using
-      command-line or remote control commands.</p><div class="table"><a name="id2547"></a><p class="title"><b>Table 9. Configuration Commands</b></p><div class="table-contents"><table class="table" summary="Configuration Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">load &lt;configFile&gt;</code></td><td>Load an nrlsmf JSON configuration file at startup or at
+      command-line or remote control commands.</p><div class="table"><a name="id2548"></a><p class="title"><b>Table 9. Configuration Commands</b></p><div class="table-contents"><table class="table" summary="Configuration Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">load &lt;configFile&gt;</code></td><td>Load an nrlsmf JSON configuration file at startup or at
               run-time.</td></tr><tr><td><code class="literal">save &lt;configFile&gt;</code></td><td>Save the current configuration to a JSON file, typically
               upon exit.</td></tr><tr><td><code class="literal">stats</code></td><td>Return interface and group information via the remote
               control interface.</td></tr></tbody></table></div></div><br class="table-break"></div><p>The "Remote-only Commands" listed here can be invoked only via the
@@ -1318,7 +1326,7 @@ Group            Interface        GRE demux
     list. The "selectorMac" and "neighborMac" apply to control of S-MPR
     forwarding. The "mneBlockMac" command is provided to support proper SMF
     behavior in the <a class="ulink" href="http://cs.itd.nrl.navy.mil/products" target="_top">NRL
-    Mobile Network Emulation (MNE)</a> environment.</p><div class="table"><a name="id2571"></a><p class="title"><b>Table 10. Remote-only Commands</b></p><div class="table-contents"><table class="table" summary="Remote-only Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">selectorMac</code>
+    Mobile Network Emulation (MNE)</a> environment.</p><div class="table"><a name="id2572"></a><p class="title"><b>Table 10. Remote-only Commands</b></p><div class="table-contents"><table class="table" summary="Remote-only Commands" border="1"><colgroup><col class="Command"><col class="Description"></colgroup><tbody><tr><td><code class="literal">selectorMac</code>
             <br><code class="literal">&lt;binary macAddrArray&gt;</code></td><td>This command can be used by external processes (e.g.,
               <span class="application">nrlolsrd</span>) to control
               <span class="application">nrlsmf</span> S-MPR forwarding. This command

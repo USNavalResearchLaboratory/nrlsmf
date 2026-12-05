@@ -1364,6 +1364,16 @@ nrlsmf --cli [-i &lt;instanceName&gt;] -c "&lt;command&gt;" [-c "&lt;command&gt;
         messages (for example, EM_ACK). JSON configuration file support
         for GRE tunnel mapping is not yet available; use command-line or
         run-time remote control commands instead.</para>
+
+        <para>An EM_ACK sets a flow to FORWARD for the whole interface.
+        On an mGRE interface that sends overlay multicast as one copy per
+        unicast peer, the flow then goes at full rate only to the peers
+        whose EM_ACK arrived from their mapped underlay address. The other
+        peers keep receiving it at the LIMIT rate, as before any EM_ACK.
+        If any acknowledging peer does not match a mapped address, every
+        peer gets the full rate. An mGRE interface whose remote is an underlay
+        multicast group sends one copy that reaches every peer, so it is
+        not affected.</para>
       </sect3>
 
       <sect3 id="GREPointToPoint">

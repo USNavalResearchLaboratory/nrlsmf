@@ -3010,6 +3010,71 @@ bool Smf::RelaysFlowOnto(const ElasticAck& ack, Interface& iface)
     }
     return otherIface;
 }  // end Smf::RelaysFlowOnto()
+#endif // ELASTIC_MCAST
+
+void Smf::FilterAckedTunnelPeers(unsigned int ifaceIndex, ProtoPktIP& ipPkt, ProtoAddressList& dests)
+{
+#ifdef ELASTIC_MCAST
+    // EM_ACKs hold a flow at FORWARD for a whole interface. On a tunnel
+    // with several unicast peers each peer gets its own copy, so only the
+    // peers that acknowledged the flow need the full rate. A multicast
+    // underlay remote reaches every peer at once, so it is left alone.
+    if (NULL == mcast_controller)
+        return;
+    ProtoAddress dstIp;
+    if (!ipPkt.GetDstAddr(dstIp) || !dstIp.IsMulticast() || dstIp.IsLinkLocal() ||
+        dstIp.HostIsEqual(ElasticAck::ELASTIC_ADDR))
+        return;
+    ProtoAddressList::Iterator dit(dests);
+    ProtoAddress dest;
+    while (dit.GetNextAddress(dest))
+    {
+        if (!dest.IsUnicast())
+            return;
+    }
+    ProtoFlow::Description flowDescription;
+    flowDescription.InitFromPkt(ipPkt);
+    MulticastFIB::Entry* entry = mcast_fib.FindEntry(flowDescription);
+    if ((NULL == entry) || (MulticastFIB::FORWARD == entry->GetDefaultForwardingStatus()))
+        return;  // unknown flow, or forwarded by policy
+    MulticastFIB::TokenBucket* bucket = entry->AccessBucketList().FindBucket(ifaceIndex);
+    if ((NULL == bucket) || (MulticastFIB::FORWARD != bucket->GetForwardingStatus()))
+        return;
+    ProtoFlow::Description membershipDescription;
+    membershipDescription.InitFromPkt(ipPkt, ifaceIndex);
+    MulticastFIB::Membership* membership =
+        mcast_controller->AccessMembershipTable().FindMembership(membershipDescription);
+    // Static or IGMP membership on the tunnel: every peer gets the flow.
+    if ((NULL == membership) || !membership->FlagIsSet(MulticastFIB::Membership::ELASTIC) ||
+        membership->FlagIsSet(MulticastFIB::Membership::STATIC) ||
+        membership->FlagIsSet(MulticastFIB::Membership::MANAGED))
+        return;
+    ProtoAddressList acked;
+    MulticastFIB::DownstreamRelayList::Iterator rit(membership->AccessDownstreamRelayList());
+    MulticastFIB::DownstreamRelay* relay;
+    while (NULL != (relay = rit.GetNextItem()))
+    {
+        // An acknowledging peer that matches no destination (its previous
+        // hop was not learned as its underlay address) could be any peer:
+        // keep every peer rather than starve it.
+        const ProtoAddress& prevHop = relay->GetMacAddr();
+        if (!prevHop.IsValid() || !dests.Contains(prevHop))
+            return;
+        if (!acked.Contains(prevHop))
+            acked.Insert(prevHop);
+    }
+    if (acked.IsEmpty())
+        return;
+    if (bucket->ProcessUnackedPeers(time_ticker.Update()))
+        return;  // the others still get the limited rate
+    dests.Destroy();
+    ProtoAddressList::Iterator ait(acked);
+    while (ait.GetNextAddress(dest))
+        dests.Insert(dest);
+#endif // ELASTIC_MCAST
+}  // end Smf::FilterAckedTunnelPeers()
+
+#ifdef ELASTIC_MCAST
 
 // Relay address for an elastic update. On GRE the previous hop is the
 // tunnel neighbor. UMP carries the forwarding source, which may be the

@@ -428,6 +428,12 @@ class Smf
         // on iface (so it may forward the flow onto iface).
         bool RelaysFlowOnto(const ElasticAck& ack, Interface& iface);
 #endif // ELASTIC_MCAST
+        // dests are a tunnel's unicast peers for the multicast packet ipPkt.
+        // When EM_ACKs hold the flow at FORWARD on the tunnel, keep the peers
+        // that acknowledged it and drop the others, except within the LIMIT
+        // rate. Leaves dests as is in every other case.
+        void FilterAckedTunnelPeers(unsigned int ifaceIndex, ProtoPktIP& ipPkt,
+                                    ProtoAddressList& dests);
 
         unsigned int FindMappedIndexForRemote(const ProtoAddress& remote)
         {

@@ -1274,12 +1274,19 @@ bool SmfApp::InterfaceMechanism::SendGrePayload(ProtoCap& cap, char* frame, unsi
     // single kernel dest; overlay multicast is sent once per mapped remote
     // (unicast peers and/or an underlay multicast group). skipGreRemote is
     // the peer this packet arrived from: that copy is not sent back.
+    // A flow that EM_ACKs hold at FORWARD goes at full rate only to the
+    // peers that acknowledged it.
     numBytes = frameLength - 14;
     char* payload = frame + 14;
     const bool overlayMcast = (0 != (0x01 & ((UINT8)frame[0])));
     ProtoAddressList dests;
     if (overlayMcast)
+    {
         smf.GetTunnelUnicastRemotes(smf_iface.GetIndex(), dests);
+        ProtoPktIP ipPkt;
+        if (!dests.IsEmpty() && ipPkt.InitFromBuffer(numBytes, (UINT32*)payload, numBytes))
+            smf.FilterAckedTunnelPeers(smf_iface.GetIndex(), ipPkt, dests);
+    }
     if (dests.IsEmpty())
     {
         const ProtoAddress& remote = cap.GetTunnelRemoteAddr();

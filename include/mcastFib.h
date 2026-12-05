@@ -147,6 +147,12 @@ class MulticastFIB
                 // TBD - also support packet size for byte-based tokens?
                 bool ProcessPacket(unsigned int currentTick);
 
+                // A tunnel with several unicast peers sends a flow that EM_ACKs
+                // hold at FORWARD at full rate only to the peers that acknowledged
+                // it. This limits what goes to the other peers, at this bucket's
+                // rate, as if the interface were still at LIMIT.
+                bool ProcessUnackedPeers(unsigned int currentTick);
+
                 const char* GetKey() const
                     {return ((const char*)&iface_index);}
                 unsigned int GetKeysize() const
@@ -160,6 +166,7 @@ class MulticastFIB
                 unsigned int        bucket_count;
                 unsigned int        ticker_prev;    // last time bucket was updated (microsecond ticks)
                 RateStat            sent_stat;
+                TokenBucket*        unacked_bucket; // see ProcessUnackedPeers()
         };  // end class MulticastFIB::TokenBucket
 
         // List of token buckets indexed by outbound iface index
@@ -902,8 +909,10 @@ class MulticastFIB
 
                 const ProtoAddress& GetIpAddr() const
                     {return ip_addr;}
-                //const ProtoAddress& GetMacAddr() const
-                //    {return mac_addr;}
+                // The previous hop the EM_ACK came from: a MAC address, or on a
+                // tunnel the peer's underlay address.
+                const ProtoAddress& GetMacAddr() const
+                    {return mac_addr;}
 
                 void Refresh(unsigned int timeoutTick)
                 {

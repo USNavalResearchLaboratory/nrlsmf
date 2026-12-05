@@ -56,6 +56,13 @@ Each phase checks, for every flow:
 * on the relay: gre1 is FORWARD because of an EM_ACK, and its downstream
   relays are exactly the acknowledging routers (phases 1 and 3).
 * traffic: members receive 8 pps; non-member hosts get at most 1 pps.
+* per peer (captured on u0, phases 1 and 2): the relay sends each GRE
+  copy of the flow separately. In phase 1 the routers that acknowledged
+  get the full 8 pps and the other routers only the LIMIT rate (1 pps),
+  although the EM_ACKs set gre1 to FORWARD for the whole interface. In
+  phase 2 the relay learns an EM_ACK's inner source instead, which may
+  not be any peer's underlay address; the relay then sends every router
+  8 pps, so only the acknowledging routers are checked.
 """
 
 from munet.mutest.userapi import script_dir
@@ -65,6 +72,7 @@ from munet.mutest.userapi import test_step
 from munet.mutest.userapi import wait_step
 
 import json
+import re
 import sys
 import time
 
@@ -460,6 +468,64 @@ def check_traffic(phase):
             )
 
 
+PEER_WINDOW_S = 4
+PEER_FULL_MIN = 6 * PEER_WINDOW_S       # 8 pps sent, some slack
+PEER_LIMIT_MAX = 1 * PEER_WINDOW_S + 2  # 1 pps LIMIT rate
+
+
+def u0_iface_of(router):
+    """u0's interface on router's LAN (10.0.N.1 on ethN)."""
+    return "eth" + UNDERLAY_OF[router].split(".")[2]
+
+
+def gre_copies(relay, window_s=PEER_WINDOW_S):
+    """{(outer dst, inner dst): packets} the relay sends to u0 in window_s."""
+    relay_ul = UNDERLAY_OF[relay]
+    raw = step(
+        "u0",
+        f"timeout {window_s} tcpdump -nn -l -i {u0_iface_of(relay)} "
+        f"'ip proto {GRE_PROTO} and src {relay_ul}' 2>/dev/null || true",
+    )
+    counts = {}
+    for ln in str(raw).splitlines():
+        m = re.search(r"IP (\S+) > (\S+): GRE.*IP \S+ > (\d+\.\d+\.\d+\.\d+)\.\d+:", ln)
+        if m:
+            key = (m.group(2), m.group(3))
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def check_peer_rates(phase, per_peer):
+    """Full rate to the peers that acknowledged. With per_peer, LIMIT to
+    the others. Without it, a relay that cannot match an acknowledging
+    peer to its underlay address sends every peer the full rate, so only
+    the acknowledging peers are checked."""
+    for group, flow in FLOWS.items():
+        relay = flow["relay"]
+        counts = gre_copies(relay)
+        for peer in ROUTERS:
+            if peer == relay:
+                continue
+            n = counts.get((UNDERLAY_OF[peer], group), 0)
+            if peer not in flow["ackers"]:
+                if not per_peer:
+                    continue
+                test_step(
+                    n <= PEER_LIMIT_MAX,
+                    f"[{phase}] relay {relay} sends {group} to {peer}, which did not "
+                    f"acknowledge, at the LIMIT rate: {n} in {PEER_WINDOW_S}s "
+                    f"(want at most {PEER_LIMIT_MAX})",
+                    target=relay,
+                )
+            else:
+                test_step(
+                    n >= PEER_FULL_MIN,
+                    f"[{phase}] relay {relay} sends {group} to {peer} at the full rate: "
+                    f"{n} in {PEER_WINDOW_S}s (want at least {PEER_FULL_MIN})",
+                    target=relay,
+                )
+
+
 def esp_spi(src, dst):
     names = list(ROUTERS)
     return 0x1000 + 0x10 * names.index(src) + names.index(dst)
@@ -539,6 +605,9 @@ def run_phase(phase, env, relay_known, wire=True):
 
     if not wire:
         return
+    section(f"[{phase}] Each peer's GRE copies follow its own acknowledgement")
+    check_peer_rates(phase, per_peer=relay_known)
+
     section(f"[{phase}] EM_ACKs on the wire")
     time.sleep(ACK_WINDOW_S)
     acks = read_ack_capture("u0", phase)
