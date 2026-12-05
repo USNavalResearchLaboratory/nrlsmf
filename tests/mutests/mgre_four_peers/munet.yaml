@@ -7,6 +7,9 @@
 #        h2 -- r2 -- lan2 ---/
 #        h3 -- r3 -- lan3 --/
 #
+# r0..r3 also share one more Ethernet LAN, "side" (their eth2). Only
+# the second-path test uses it; other tests leave it unaddressed.
+#
 # u0 is the "underlay" node: it does no GRE/nrlsmf overlay work of its
 # own (except in the multicast-underlay test, where it acts purely as a
 # multicast dataplane relay between the LANs). It exists only to route
@@ -29,6 +32,7 @@ topology:
     - name: lanh1
     - name: lanh2
     - name: lanh3
+    - name: side
   nodes:
     - name: u0
       kind: frr
@@ -58,18 +62,22 @@ topology:
       connections:
         - to: lan0
         - to: lanh0
+        - to: side
     - name: r1
       kind: frr
       connections:
         - to: lan1
         - to: lanh1
+        - to: side
     - name: r2
       kind: frr
       connections:
         - to: lan2
         - to: lanh2
+        - to: side
     - name: r3
       kind: frr
       connections:
         - to: lan3
         - to: lanh3
+        - to: side

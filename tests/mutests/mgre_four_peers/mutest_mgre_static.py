@@ -103,6 +103,7 @@ from smf_cli import check_common_show
 from smf_cli import check_group_elastic
 from smf_cli import check_show_neighbors
 from smf_cli import check_show_tunnel
+from smf_cli import check_show_tunnel_config
 from smf_cli import cli_cmd
 from smf_cli import show_json
 from smf_cli import wait_em_flow
@@ -345,6 +346,10 @@ for name, cfg in ROUTERS.items():
         overlay_ip=cfg["overlay"],
         want_c=True,
     )
+    check_show_tunnel_config(
+        name, inst, GRE_DEV, "static",
+        inject=[p["underlay"] for p in peers], groups={},
+    )
     check_show_neighbors(
         name, inst, GRE_DEV,
         remotes=[p["underlay"] for p in peers],
@@ -491,6 +496,10 @@ check_show_tunnel(
     local=ROUTERS["r0"]["underlay"],
     remotes=[p["underlay"] for p in peers_r0],
     overlay_ip=ROUTERS["r0"]["overlay"],
+)
+check_show_tunnel_config(
+    "r0", "smf-r0", GRE_DEV, "dynamic",
+    inject=[p["underlay"] for p in peers_r0], groups={},
 )
 check_show_neighbors(
     "r0", "smf-r0", GRE_DEV,
