@@ -57,6 +57,7 @@ import time
 
 sys.path.insert(0, str(script_dir()))
 sys.path.insert(0, str(script_dir().parent))
+from smf_cli import check_show_tunnel_config
 from smf_cli import expect_ok
 
 ROUTERS = {
@@ -193,6 +194,7 @@ def start_nrlsmf(extra):
         )
         wait_step(name, 'grep "regular group" nrlsmf-linklocal-replicate.log', match="overlay",
                   desc=f"{name} nrlsmf running on {GRE_DEV}", timeout=20)
+        check_show_tunnel_config(name, f"smf-{name}", GRE_DEV, "dynamic", groups={})
 
 
 def check_neighbors_up(label):

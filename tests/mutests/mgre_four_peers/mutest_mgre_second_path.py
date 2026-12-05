@@ -61,6 +61,7 @@ from four_peer_hosts import start_host_mcast_client
 from four_peer_hosts import start_overlay_mcast_servers
 from four_peer_hosts import wait_igmp_group
 from four_peer_hosts import wait_overlay_mcast_receivers
+from smf_cli import check_show_tunnel_config
 from smf_cli import cli_cmd
 
 # Underlay LAN addressing (matches */etc.frr/frr.conf). "u0" is the u0
@@ -232,6 +233,7 @@ for name, cfg in ROUTERS.items():
         desc=f"{name} nrlsmf running on {SIDE_DEV} and {GRE_DEV}",
         timeout=20,
     )
+    check_show_tunnel_config(name, inst(name), GRE_DEV, "dynamic", groups={})
 
 wait_overlay_mcast_receivers(wait_step, RECV_HOSTS)
 # A host member behind r1 makes r1 pull the group in on its igmpProxy

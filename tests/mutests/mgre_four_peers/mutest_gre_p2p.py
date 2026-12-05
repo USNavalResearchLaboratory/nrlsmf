@@ -66,6 +66,7 @@ from four_peer_hosts import wait_overlay_mcast_receivers
 from smf_cli import check_common_show
 from smf_cli import check_show_neighbors
 from smf_cli import check_show_tunnel
+from smf_cli import check_show_tunnel_config
 
 # Two independent P2P GRE pairs, sharing the four-router underlay
 # topology. Each pair gets its own /30 overlay subnet so the two
@@ -229,6 +230,7 @@ for a, b in PAIRS:
         a, inst_a, GRE_DEV,
         local=UNDERLAY[a], remotes=[UNDERLAY[b]], overlay_ip=OVERLAY[a], want_c=False,
     )
+    check_show_tunnel_config(a, inst_a, GRE_DEV, "p2p", inject=[UNDERLAY[b]], groups={})
     check_show_neighbors(
         a, inst_a, GRE_DEV,
         remotes=[UNDERLAY[b]], min_count=1,
@@ -237,6 +239,7 @@ for a, b in PAIRS:
         b, inst_b, GRE_DEV,
         local=UNDERLAY[b], remotes=[UNDERLAY[a]], overlay_ip=OVERLAY[b], want_c=False,
     )
+    check_show_tunnel_config(b, inst_b, GRE_DEV, "p2p", inject=[UNDERLAY[a]], groups={})
     check_show_neighbors(
         b, inst_b, GRE_DEV,
         remotes=[UNDERLAY[a]], min_count=1,

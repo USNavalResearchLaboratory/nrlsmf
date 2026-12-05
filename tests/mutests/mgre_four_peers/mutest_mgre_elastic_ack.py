@@ -80,6 +80,7 @@ from four_peer_hosts import enable_host_igmp
 from four_peer_hosts import setup_host_lan
 from four_peer_hosts import wait_igmp_group
 from smf_cli import check_group_elastic
+from smf_cli import check_show_tunnel_config
 from smf_cli import cli_cmd
 from smf_cli import parse_json_blob
 
@@ -290,6 +291,13 @@ def start_nrlsmf(phase, env):
             name, inst(name), "overlay", enabled=True,
             ifaces=(ROUTER_HOST_IFACE, GRE_DEV),
         )
+        if name in ("r0", "r2"):
+            check_show_tunnel_config(name, inst(name), GRE_DEV, "dynamic", groups={})
+        else:
+            check_show_tunnel_config(
+                name, inst(name), GRE_DEV, "static",
+                inject=[UNDERLAY_OF[o] for o in ROUTERS if o != name], groups={},
+            )
 
 
 def check_wire(phase, acks, relay_known):

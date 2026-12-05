@@ -109,6 +109,7 @@ from kernel_compat import min_kernel_version
 from smf_cli import check_common_show
 from smf_cli import check_show_neighbors
 from smf_cli import check_show_tunnel
+from smf_cli import check_show_tunnel_config
 from smf_cli import show_json
 
 ROUTERS = {
@@ -404,6 +405,10 @@ for name, cfg in ROUTERS.items():
         remotes=[p["underlay"] for p in peers],
         overlay_ip=cfg["overlay"],
         want_c=True,
+    )
+    check_show_tunnel_config(
+        name, inst, GRE_DEV, "external",
+        inject=[p["underlay"] for p in peers], groups={},
     )
     # External GRE has no ip neigh table; mapped remotes appear as Neighbor IP "-".
     check_show_neighbors(

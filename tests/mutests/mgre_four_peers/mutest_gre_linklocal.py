@@ -39,6 +39,7 @@ from four_peer_hosts import setup_host_lan
 from four_peer_hosts import start_host_mcast_client
 from four_peer_hosts import start_overlay_mcast_servers
 from smf_cli import check_group_elastic
+from smf_cli import check_show_tunnel_config
 
 UNDERLAY = {
     "r0": "10.0.0.2",
@@ -115,6 +116,10 @@ def start_smf(advertise):
             name, f"smf-{name}", "tunnel", enabled=True,
             ifaces=("eth1", GRE_DEV),
             method="Advertise" if advertise else "Elastic",
+        )
+        other = "r1" if name == "r0" else "r0"
+        check_show_tunnel_config(
+            name, f"smf-{name}", GRE_DEV, "p2p", inject=[UNDERLAY[other]], groups={},
         )
 
 

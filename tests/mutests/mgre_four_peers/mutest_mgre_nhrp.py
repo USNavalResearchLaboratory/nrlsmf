@@ -92,6 +92,7 @@ from four_peer_hosts import wait_overlay_mcast_receivers
 from smf_cli import check_common_show
 from smf_cli import check_show_neighbors
 from smf_cli import check_show_tunnel
+from smf_cli import check_show_tunnel_config
 
 # Underlay LAN addressing (matches */etc.frr/frr.conf). Overlay/tunnel
 # addresses are deliberately drawn from a separate 10.100.0.0/24 range
@@ -349,6 +350,8 @@ for name in SPOKES:
         remotes=[ROUTERS[HUB]["underlay"]],
         overlay_ip=ROUTERS[name]["overlay"],
     )
+    # map dynamic: remotes come from the nhrpd-programmed neigh table.
+    check_show_tunnel_config(name, inst, GRE_DEV, "dynamic", groups={})
     check_show_neighbors(
         name, inst, GRE_DEV,
         remotes=[ROUTERS[HUB]["underlay"]],
@@ -363,6 +366,10 @@ check_show_tunnel(
     local=ROUTERS[HUB]["underlay"],
     remotes=[ROUTERS[s]["underlay"] for s in SPOKES],
     overlay_ip=ROUTERS[HUB]["overlay"],
+)
+check_show_tunnel_config(
+    HUB, hub_inst, GRE_DEV, "dynamic",
+    inject=[ROUTERS[s]["underlay"] for s in SPOKES], groups={},
 )
 check_show_neighbors(
     HUB, hub_inst, GRE_DEV,
