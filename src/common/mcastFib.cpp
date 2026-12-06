@@ -648,13 +648,15 @@ MulticastFIB::MembershipTable::AgeIterator::~AgeIterator()
 
 MulticastFIB::TokenBucket::TokenBucket(unsigned int ifaceIndex)
   : iface_index(ifaceIndex), forwarding_status(LIMIT),
-    bucket_depth(10), bucket_count(10), ticker_prev(0)
+    bucket_depth(10), bucket_count(10), ticker_prev(0), unacked_bucket(NULL)
 {
     SetRate(1.0);
 }
 
 MulticastFIB::TokenBucket::~TokenBucket()
 {
+    if (NULL != unacked_bucket)
+        delete unacked_bucket;
 }
 
 void MulticastFIB::TokenBucket::SetRate(double pktsPerSecond)
@@ -732,6 +734,23 @@ bool MulticastFIB::TokenBucket::ProcessPacket(unsigned int currentTick)
             return false;
     }
 }  // end MulticastFIB::TokenBucket::ProcessPacket()
+
+bool MulticastFIB::TokenBucket::ProcessUnackedPeers(unsigned int currentTick)
+{
+    if (NULL == unacked_bucket)
+    {
+        if (NULL == (unacked_bucket = new TokenBucket(iface_index)))
+        {
+            PLOG(PL_ERROR, "MulticastFIB::TokenBucket::ProcessUnackedPeers() new TokenBucket error: %s\n", GetErrorString());
+            return true;  // send to every peer as before
+        }
+        unacked_bucket->bucket_depth = bucket_depth;
+        unacked_bucket->token_interval = token_interval;
+        unacked_bucket->Reset(currentTick);
+    }
+    unacked_bucket->forwarding_status = LIMIT;
+    return unacked_bucket->ProcessPacket(currentTick);
+}  // end MulticastFIB::TokenBucket::ProcessUnackedPeers()
 
 
 MulticastFIB::ActivityStatus::ActivityStatus()
@@ -3106,7 +3125,7 @@ void ElasticMulticastController::HandleIGMP(ProtoPktIGMP& igmpMsg, const ProtoAd
             {
                 ProtoAddress groupAddr;
                 groupRecord.GetGroupAddress(groupAddr);
-                if (groupAddr.IsLinkLocal()) break;  // ignore link local join / leave messages
+                if (groupAddr.IsLinkLocal()) continue;  // skip a link local record, keep reading the rest
                 unsigned int nsrc = groupRecord.GetNumSources();
                 if (0 == nsrc)
                 {

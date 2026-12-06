@@ -930,10 +930,12 @@ nrlsmf --cli [-i &lt;instanceName&gt;] -c "&lt;command&gt;" [-c "&lt;command&gt;
             underlay network. The <command>ujoin</command> (underlay join)
             command causes <application>nrlsmf</application> to join the
             designated IP multicast <parameter>&lt;groupAddr&gt;</parameter>
-            on the given <parameter>&lt;ifaceName&gt;</parameter>. This is
-            generally needed for GRE decapsulation to successfully work with
-            multicast-underlay mGRE (the kernel tunnel remote is the group).
-            On a wildcard-remote mGRE device the kernel does not demux
+            on the given <parameter>&lt;ifaceName&gt;</parameter>. It is
+            not needed on a multicast-underlay mGRE device (the kernel
+            tunnel remote is the group): the kernel joins the group itself
+            when the device comes up. It is needed for a group that is
+            mapped on a wildcard-remote mGRE device, where the kernel does
+            not join it. On a wildcard-remote mGRE device the kernel does not demux
             GRE-in-multicast by outer destination; if that same group is
             also a mapped inject remote, <command>ujoin</command> additionally
             enables an underlay capture so
@@ -1136,7 +1138,13 @@ nrlsmf --cli [-i &lt;instanceName&gt;] -c "&lt;command&gt;" [-c "&lt;command&gt;
             <literal>I</literal> incomplete, <literal>F</literal> failed,
             <literal>N</literal> no-ARP, <literal>M</literal>
             permanent (for example <literal>CR</literal> is configured and
-            reachable).</entry>
+            reachable). "<literal>show tunnel config</literal>" gives one
+            line per GRE/mGRE device: its <literal>Mode</literal>, the
+            kernel <literal>Remote</literal>, and the underlay
+            destinations overlay multicast is sent to
+            (<literal>Inject</literal>), followed by the
+            <command>ujoin</command> groups (see
+            <xref linkend="GRETunnelConfig"/>).</entry>
           </row>
 
           <row>
@@ -1356,6 +1364,16 @@ nrlsmf --cli [-i &lt;instanceName&gt;] -c "&lt;command&gt;" [-c "&lt;command&gt;
         messages (for example, EM_ACK). JSON configuration file support
         for GRE tunnel mapping is not yet available; use command-line or
         run-time remote control commands instead.</para>
+
+        <para>An EM_ACK sets a flow to FORWARD for the whole interface.
+        On an mGRE interface that sends overlay multicast as one copy per
+        unicast peer, the flow then goes at full rate only to the peers
+        whose EM_ACK arrived from their mapped underlay address. The other
+        peers keep receiving it at the LIMIT rate, as before any EM_ACK.
+        If any acknowledging peer does not match a mapped address, every
+        peer gets the full rate. An mGRE interface whose remote is an underlay
+        multicast group sends one copy that reaches every peer, so it is
+        not affected.</para>
       </sect3>
 
       <sect3 id="GREPointToPoint">
@@ -1642,10 +1660,7 @@ ip neigh add 172.16.0.4 lladdr 10.0.3.2 dev gre0 nud permanent</programlisting>
           wildcard. A single encapsulated transmission is sent once, to
           that group; the underlay network's own multicast routing (for
           example, PIM) replicates and delivers it to every peer that
-          has joined the group. This is the mode
-          <application>nrlsmf</application>'s
-          <command>ujoin</command>/<command>uleave</command> commands
-          exist for, and it is the most natural fit for SMF: symmetric,
+          has joined the group. It is the most natural fit for SMF: symmetric,
           no hub, no per-peer replication — the same job SMF already
           does on a physical broadcast medium, relocated onto a
           WAN.</para>
@@ -1672,28 +1687,52 @@ ip neigh add 172.16.0.4 lladdr 10.0.3.2 dev gre0 nud permanent</programlisting>
           <literal>10.0.2.2</literal>/<literal>172.16.0.3</literal> —
           symmetric, no hub role):</emphasis></para>
 
-          <programlisting>ip tunnel add gre0 mode gre local 10.0.0.2 remote 239.1.1.1 ttl 16
+          <programlisting>ip tunnel add gre0 mode gre local 10.0.0.2 remote 239.1.1.1 ttl 16 dev eth0
 ip addr add 172.16.0.1/24 dev gre0
+ip link set gre0 multicast on
 ip link set gre0 up</programlisting>
+
+          <para>When the device comes up, the Linux kernel itself joins
+          the group (IGMP) on the underlay interface and sends GRE to
+          that group out of it. Without <literal>dev</literal>, the
+          kernel picks the interface from its route to the group, which
+          is the default route unless there is a more specific one; if
+          that is not the underlay interface, the join and the GRE go
+          out of the wrong interface. Either bind the device with
+          <literal>dev</literal> as above, or add a route for the group
+          (<literal>ip route add 239.1.1.1/32 dev eth0</literal>) before
+          bringing the device up. Check the join with
+          <literal>ip maddr show dev eth0</literal>.</para>
 
           <para><emphasis>nrlsmf configuration (each node):</emphasis></para>
 
           <programlisting>nrlsmf add overlay,cf,gre0,wlan0 \
-       layered gre0 \
-       ujoin 239.1.1.1,eth0</programlisting>
+       layered gre0</programlisting>
 
-          <para><command>ujoin</command>/<command>uleave</command> are
-          issued against the <emphasis>underlay</emphasis> interface
-          (<literal>eth0</literal>), not the GRE interface itself — they
-          join or leave the multicast group on the physical network so
-          the kernel GRE device (whose remote is already that group)
-          actually receives the encapsulated traffic to decapsulate.
-          Mirror with <literal>uleave 239.1.1.1,eth0</literal> on
-          shutdown or reconfiguration. This is not the same as mapping
-          a multicast group onto a wildcard-remote mGRE device; the
-          kernel already demuxes GRE-in-multicast onto the tunnel, so
+          <para><emphasis>Overlay unicast:</emphasis> the device has no
+          per-peer next hop, so every unicast packet also goes to the
+          group and every peer receives it. A peer that forwards IP
+          routes a packet meant for another peer back into the tunnel;
+          with four or more peers those copies multiply until their TTL
+          runs out. Do not route overlay unicast over this
+          device on nodes that forward IP; use a wildcard-remote device
+          with mapped unicast peers (Mode A or B, or a mixed map) for
+          unicast.</para>
+
+          <para>No <command>map</command> and no <command>ujoin</command>
+          are needed: <application>nrlsmf</application> reads the group
+          from the device and sends each overlay multicast packet to it
+          once, and the kernel has already joined the group. A
+          <command>ujoin</command> of the same group on the underlay
+          interface is harmless (it only adds a second reference to the
+          same membership). This is not the same as mapping a multicast
+          group onto a wildcard-remote mGRE device; the kernel already
+          demuxes GRE-in-multicast onto the tunnel, so
           <application>nrlsmf</application> does not also strip GRE from
-          underlay capture (that would double-process the packet).</para>
+          underlay capture (that would double-process the packet).
+          "<literal>show tunnel config</literal>" reports the device as
+          mode <literal>multicast</literal> with the group as its only
+          <literal>Inject</literal> destination.</para>
 
           <para>When Elastic Multicast routing is enabled, the same
           tunnel endpoint information is used to route EM control
@@ -1701,12 +1740,17 @@ ip link set gre0 up</programlisting>
           correct interface — another reason accurate endpoint state
           matters even when data-plane decapsulation "just works."</para>
 
-          <para>This mode only works if the underlay genuinely supports
-          IP multicast routing end-to-end. If it does not, GRE-over-
-          multicast can silently fall back to resolving individual
-          neighbors instead of true multicast fan-out — worth verifying
-          the underlay's multicast path explicitly before relying on
-          this mode.</para>
+          <para>This mode only works if the underlay routes the group
+          end to end: every router between the sites must run multicast
+          routing (for example PIM, with an RP for the group in
+          PIM-SM), and each site's first-hop router must see the
+          site's IGMP join. There is no fallback to unicast; if the
+          underlay drops the group, peers simply receive nothing. To
+          check, capture GRE to the group on a receiving site's
+          underlay interface
+          (<literal>tcpdump -ni eth0 ip proto 47 and dst host
+          239.1.1.1</literal>) and look at the underlay routers'
+          multicast routes for the group.</para>
         </sect4>
 
         <sect4 id="GREMixedUnderlay">
@@ -1925,9 +1969,10 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</programlisting>
               <row>
                 <entry>mGRE Mode C (multicast underlay)</entry>
                 <entry>None — underlay multicast fan-out (PIM)</entry>
-                <entry><command>ujoin</command>/<command>uleave</command>
-                on the underlay interface (IGMP join; kernel demuxes
-                GRE-in-mcast onto the tunnel)</entry>
+                <entry>None; the kernel joins the group (bind the device
+                to the underlay interface with <literal>dev</literal>,
+                or route the group there) and demuxes GRE-in-mcast onto
+                the tunnel</entry>
                 <entry>Symmetric SMF/MANET-gateway overlays</entry>
               </row>
 
@@ -2057,9 +2102,9 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</programlisting>
                 <entry>Join multicast group
                 &lt;<literal>groupAddr</literal>&gt; on underlay
                 interface &lt;<literal>iface</literal>&gt; so the host
-                receives GRE-in-multicast. On multicast-underlay mGRE
-                this is an IGMP join so the kernel tunnel (remote
-                already the group) can decapsulate. On a wildcard-remote
+                receives GRE-in-multicast. Not needed on
+                multicast-underlay mGRE, where the kernel joins the
+                group (the device remote) itself. On a wildcard-remote
                 mGRE device, if that same group is also a mapped inject
                 remote, this additionally enables underlay capture so
                 <application>nrlsmf</application> can strip GRE and
@@ -2079,6 +2124,96 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</programlisting>
             </tbody>
           </tgroup>
         </table>
+      </sect3>
+
+      <sect3 id="GRETunnelConfig">
+        <title>Checking the Tunnel Configuration</title>
+
+        <para>"<literal>nrlsmf --cli -c "show tunnel config"</literal>"
+        shows how <application>nrlsmf</application> sees each GRE/mGRE
+        device and where it sends overlay multicast. Add
+        <literal>json</literal> for machine-readable output. For
+        example, on a node with a multicast-underlay device
+        (<literal>gre0</literal>) and a wildcard-remote device
+        (<literal>gre1</literal>) that maps a group and one unicast
+        peer:</para>
+
+        <programlisting>Mode: how overlay multicast leaves the device (p2p, external, multicast,
+static, dynamic, group, mixed, unmapped). Remote is the kernel remote.
+Inject lists every underlay destination nrlsmf sends it to.
+Flags: D = Dynamic (learns peers from ip neigh), L = Layered
+
+Interface        Mode      Local            Remote           Flags Inject
+---------------- --------- ---------------- ---------------- ----- ------
+gre0             multicast 10.0.0.2         239.1.1.1        L     239.1.1.1
+gre1             mixed     10.0.0.2         0.0.0.0          L     10.0.4.2,239.2.2.2
+
+Underlay groups (ujoin)
+
+Group            Interface        GRE demux
+---------------- ---------------- ---------
+239.2.2.2        eth0             yes</programlisting>
+
+        <para><literal>Mode</literal> is one of:</para>
+
+        <itemizedlist>
+          <listitem>
+            <para><literal>p2p</literal>: point-to-point GRE (the
+            kernel remote is a unicast peer).</para>
+          </listitem>
+
+          <listitem>
+            <para><literal>multicast</literal>: multicast-underlay
+            mGRE (<xref linkend="GREModeC"/>); the kernel remote is a
+            group.</para>
+          </listitem>
+
+          <listitem>
+            <para><literal>static</literal>: wildcard-remote mGRE with
+            unicast <command>map</command>s only.</para>
+          </listitem>
+
+          <listitem>
+            <para><literal>dynamic</literal>: wildcard-remote mGRE with
+            <literal>map …,dynamic</literal>; peers come from the
+            kernel neighbor table (NHRP or static NBMA).</para>
+          </listitem>
+
+          <listitem>
+            <para><literal>group</literal>: wildcard-remote mGRE that
+            maps only underlay groups.</para>
+          </listitem>
+
+          <listitem>
+            <para><literal>mixed</literal>: wildcard-remote mGRE that
+            maps an underlay group plus unicast (or dynamic) peers
+            (<xref linkend="GREMixedUnderlay"/>).</para>
+          </listitem>
+
+          <listitem>
+            <para><literal>external</literal>: metadata
+            ("external") GRE (<xref linkend="GREExternal"/>).</para>
+          </listitem>
+
+          <listitem>
+            <para><literal>unmapped</literal>: wildcard-remote mGRE
+            with nothing mapped yet, so overlay multicast sent on it
+            has no peer to reach.</para>
+          </listitem>
+        </itemizedlist>
+
+        <para><literal>Flags</literal> are <literal>D</literal>
+        (learns peers dynamically) and <literal>L</literal>
+        (layered). <literal>Inject</literal> lists every underlay
+        destination that gets one copy of each overlay multicast
+        packet sent on the device, with the number learned from the
+        kernel noted. The underlay group table lists
+        <command>ujoin</command> groups and whether GRE received to
+        that group is decapsulated by <application>nrlsmf</application>
+        (<literal>GRE demux</literal>, set when the group is also
+        mapped on a wildcard-remote device). A multicast-underlay
+        device's own group is joined by the kernel and is not listed
+        there.</para>
       </sect3>
     </sect2>
 
@@ -2410,6 +2545,8 @@ ip neigh add 172.16.0.5 lladdr 10.0.4.2 dev gre0 nud permanent</programlisting>
     (a subcommand of <literal>interface</literal>),
     <literal>tunnel</literal>, <literal>tunnel neighbors</literal>
     (GRE/mGRE neighbors from configuration and/or the kernel),
+    <literal>tunnel config</literal> (each GRE/mGRE device's mode and
+    where overlay multicast goes),
     <literal>groups</literal>, <literal>groups memberships</literal>,
     and <literal>igmp groups</literal>. The last three require an Elastic
     Multicast build. The unmodified command is the default listing.

@@ -388,3 +388,32 @@ def check_show_neighbors(node, instance, iface, remotes=None, neighbor_ips=None,
     if want_c is True:
         test_step(any("C" in (r.get("Flags") or "") for r in on_if),
                   f"{node} neighbor Flags include C on {iface}", target=node)
+
+
+def check_show_tunnel_config(node, instance, iface, mode, inject=None, groups=None):
+    """Assert show tunnel config json: iface Mode, Inject list, ujoin groups.
+
+    ``inject`` is the exact set of underlay destinations nrlsmf sends
+    overlay multicast to on iface. ``groups`` maps each ujoin group to
+    its underlay interface.
+    """
+    data = show_json(node, "show tunnel config", instance)
+    if not isinstance(data, dict):
+        test_step(False, f"{node} show tunnel config json", target=node)
+        return None
+    rows = _rows_for_iface(data.get("Tunnels"), iface)
+    test_step(bool(rows), f"{node} show tunnel config has {iface}", target=node)
+    if not rows:
+        return data
+    have = rows[0].get("Mode")
+    test_step(have == mode, f"{node} {iface} Mode is {have!r} (want {mode!r})", target=node)
+    if inject is not None:
+        have = sorted(rows[0].get("Inject") or [])
+        test_step(have == sorted(inject),
+                  f"{node} {iface} Inject is {have} (want {sorted(inject)})", target=node)
+    if groups is not None:
+        have = {g.get("Group"): g.get("Interface")
+                for g in data.get("UnderlayGroups") or [] if isinstance(g, dict)}
+        test_step(have == dict(groups),
+                  f"{node} ujoin groups are {have} (want {dict(groups)})", target=node)
+    return data
